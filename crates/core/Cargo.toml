@@ -1,0 +1,16 @@
+[package]
+name = "everything-core"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+bincode.workspace = true
+bytemuck.workspace = true
+crc32fast.workspace = true
+memchr.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

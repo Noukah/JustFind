@@ -1,0 +1,1617 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod icons;
+mod metadata;
+mod pipe_client;
+mod renderer;
+mod shell_win32;
+
+use everything_core::ipc::{ClientRequest, FilterKind, ServiceEvent, SortColumn, SortOrder};
+use everything_ui::config::{AppConfig, HotkeyConfig};
+use everything_ui::i18n::{resolve_strings, Strings};
+use everything_ui::shortcuts::{resolve_shortcut, KeyEvent, LogicalKey, ShortcutCommand};
+use everything_ui::state::{
+    join_row_path, AppState, UiAction, WindowMode, FLOATING_W,
+};
+use metadata::{MetadataCache, WM_METADATA_READY};
+use pipe_client::{PipeClient, PipeMsg, WM_PIPE_EVENT};
+use renderer::{default_main_size, HitTarget, Renderer};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows::core::w;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_F10, VK_F11, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_COMMA,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
+    GetSystemMetrics, GetWindowRect, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, HTBOTTOMRIGHT, HWND_BROADCAST,
+    IDC_ARROW, IDC_SIZEWE, MINMAXINFO, MSG, SC_MAXIMIZE, SC_RESTORE, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO, WM_HOTKEY,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+};
+
+const WM_TRAY_WAKE: u32 = WM_USER + 4;
+const ANIM_TIMER_ID: usize = 1;
+const CARET_TIMER_ID: usize = 2;
+const REFRESH_TIMER_ID: usize = 3;
+const META_TIMER_ID: usize = 4;
+
+struct UiRuntime {
+    hwnd: HWND,
+    floating_hwnd: HWND,
+    dpi: f32,
+    width_dip: f32,
+    height_dip: f32,
+    floating_x: i32,
+    floating_y: i32,
+    hover: HitTarget,
+    dragging_scrollbar: bool,
+    dragging_col_div: Option<usize>,
+    wheel_accum: i32,
+    query_in_flight: bool,
+    pending_scroll_query: bool,
+    dirty_index_refresh: bool,
+    pending_total_entries: Option<u64>,
+    last_user_activity: Instant,
+    anim_last_tick: Option<Instant>,
+    suppress_focus_loss: bool,
+    restore_msg: u32,
+    config_path: PathBuf,
+    config: AppConfig,
+    strings: &'static Strings,
+    state: AppState,
+    renderer: Renderer,
+    pipe: PipeClient,
+    meta: MetadataCache,
+    _tray: Option<TrayIcon>,
+    tray_menu_rx: Receiver<MenuEvent>,
+    tray_icon_rx: Receiver<TrayIconEvent>,
+    tray_id_open: MenuId,
+    tray_id_float: MenuId,
+    tray_id_exit: MenuId,
+}
+
+thread_local! {
+    static RUNTIME: RefCell<Option<UiRuntime>> = const { RefCell::new(None) };
+}
+
+impl UiRuntime {
+    fn scale(&self) -> f32 {
+        self.dpi / 96.0
+    }
+
+    fn invalidate(&mut self) {
+        if self.state.mode == WindowMode::FloatingBar {
+            self.height_dip = self.state.anim_height;
+            self.renderer.paint_floating_layered(
+                self.floating_hwnd,
+                self.floating_x,
+                self.floating_y,
+                self.dpi,
+                &self.state,
+                &self.config,
+                self.strings,
+                self.hover,
+            );
+        } else {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+        }
+    }
+
+    fn start_anim_timer(&mut self) {
+        self.anim_last_tick = Some(Instant::now());
+        unsafe {
+            // 10 ms (< 15.625 ms Windows tick) ensures 64 Hz instead of rounding up to 31.25 ms (32 Hz)
+            SetTimer(self.hwnd, ANIM_TIMER_ID, 10, None);
+        }
+    }
+
+    fn reset_caret_blink(&mut self) {
+        self.state.caret_visible = true;
+        unsafe {
+            SetTimer(self.hwnd, CARET_TIMER_ID, 530, None);
+        }
+    }
+
+    fn stop_caret_blink(&mut self) {
+        self.state.caret_visible = false;
+        unsafe {
+            let _ = KillTimer(self.hwnd, CARET_TIMER_ID);
+        }
+    }
+
+    fn dispatch_query(&mut self) {
+        let limit = match self.state.mode {
+            WindowMode::FloatingBar => 16,
+            _ => 64,
+        };
+        let omit_patterns = if self.config.omit_noisy_paths {
+            self.config.omission_patterns.clone()
+        } else {
+            Vec::new()
+        };
+        self.query_in_flight = true;
+        self.pending_scroll_query = false;
+        self.pipe.send(ClientRequest::Query {
+            gen_id: self.state.query_gen,
+            text: self.state.query.clone(),
+            offset: self.state.scroll_offset,
+            limit,
+            filter: self.state.filter,
+            sort_col: self.state.sort_col,
+            sort_order: self.state.sort_order,
+            omit_patterns,
+        });
+    }
+
+    /// Backpressure-driven live scroll: never cancels an in-flight scroll query;
+    /// if a reply is already in flight, marks `pending_scroll_query` so the latest
+    /// `scroll_offset` is dispatched the instant the current reply renders.
+    fn request_scroll_query(&mut self) {
+        self.last_user_activity = Instant::now();
+        if !self.query_in_flight {
+            self.dispatch_query();
+        } else {
+            self.pending_scroll_query = true;
+        }
+        self.invalidate();
+    }
+
+    fn arm_index_refresh_debounce(&mut self) {
+        self.dirty_index_refresh = true;
+        unsafe {
+            SetTimer(self.hwnd, REFRESH_TIMER_ID, 350, None);
+        }
+    }
+
+    fn request_visible_metadata(&self) {
+        if self.state.mode != WindowMode::MainWindow || self.state.rows.is_empty() {
+            return;
+        }
+        let paths: Vec<String> = self.state.rows.iter().map(join_row_path).collect();
+        self.meta.request_visible(paths);
+    }
+
+    fn schedule_visible_metadata(&self) {
+        if self.state.mode != WindowMode::MainWindow || self.state.rows.is_empty() {
+            return;
+        }
+        if self.dragging_scrollbar || self.last_user_activity.elapsed() < Duration::from_millis(90)
+        {
+            unsafe {
+                SetTimer(self.hwnd, META_TIMER_ID, 90, None);
+            }
+        } else {
+            self.request_visible_metadata();
+        }
+    }
+
+    fn sort_visible_by_modified_if_needed(&mut self) {
+        if self.state.sort_col != SortColumn::Modified {
+            return;
+        }
+        let order = self.state.sort_order;
+        let meta = &self.meta;
+        self.state.rows.sort_by(|a, b| {
+            let ma = meta.get(&join_row_path(a)).unwrap_or_default();
+            let mb = meta.get(&join_row_path(b)).unwrap_or_default();
+            let ord = ma.cmp(&mb);
+            match order {
+                SortOrder::Asc => ord,
+                SortOrder::Desc => ord.reverse(),
+            }
+        });
+    }
+
+    fn set_capturing_hotkey(&mut self, capturing: bool) {
+        if self.state.capturing_hotkey == capturing {
+            return;
+        }
+        self.state.capturing_hotkey = capturing;
+        if capturing {
+            shell_win32::unregister_global_hotkey(self.hwnd);
+        } else {
+            let _ = shell_win32::register_global_hotkey(self.hwnd, &self.config.hotkey);
+        }
+        self.invalidate();
+    }
+
+    fn apply_new_hotkey(&mut self, new_cfg: HotkeyConfig) {
+        shell_win32::unregister_global_hotkey(self.hwnd);
+        match shell_win32::register_global_hotkey(self.hwnd, &new_cfg) {
+            Ok(()) => {
+                self.config.hotkey = new_cfg;
+                let _ = self.config.save_to(&self.config_path);
+                self.state.status_error = None;
+            }
+            Err(e) => {
+                // Re-register previous hotkey so user isn't left without one
+                let _ = shell_win32::register_global_hotkey(self.hwnd, &self.config.hotkey);
+                self.state.status_error = Some(format!(
+                    "Atajo {} ocupado ({e})",
+                    new_cfg.display_label()
+                ));
+            }
+        }
+        self.state.capturing_hotkey = false;
+        self.invalidate();
+    }
+
+    fn sync_client_size(&mut self) {
+        unsafe {
+            let mut rc = RECT::default();
+            if GetClientRect(self.hwnd, &mut rc).is_ok() {
+                self.dpi = GetDpiForWindow(self.hwnd) as f32;
+                let s = self.scale();
+                let cw = (rc.right - rc.left).max(1) as u32;
+                let ch = (rc.bottom - rc.top).max(1) as u32;
+                self.width_dip = cw as f32 / s;
+                self.height_dip = ch as f32 / s;
+                self.renderer.resize(cw, ch, self.dpi);
+            }
+        }
+    }
+
+    fn apply_action(&mut self, action: UiAction) {
+        match action {
+            UiAction::None => {}
+            UiAction::HideWindow => unsafe {
+                let _ = KillTimer(self.hwnd, ANIM_TIMER_ID);
+                let _ = KillTimer(self.hwnd, CARET_TIMER_ID);
+                self.anim_last_tick = None;
+                let _ = ShowWindow(self.floating_hwnd, SW_HIDE);
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                self.renderer.release_floating_surface();
+                shell_win32::trim_working_set();
+            },
+            UiAction::ShowMainWindow => {
+                self.suppress_focus_loss = true;
+                unsafe {
+                    let _ = ShowWindow(self.floating_hwnd, SW_HIDE);
+                }
+                let (mw, mh) = default_main_size();
+                self.dpi = unsafe { GetDpiForWindow(self.hwnd) as f32 };
+                let s = self.scale();
+                let mut wr = RECT {
+                    left: 0,
+                    top: 0,
+                    right: (mw * s).round() as i32,
+                    bottom: (mh * s).round() as i32,
+                };
+                unsafe {
+                    let _ = AdjustWindowRectExForDpi(
+                        &mut wr,
+                        WS_OVERLAPPEDWINDOW,
+                        false,
+                        WS_EX_APPWINDOW,
+                        self.dpi as u32,
+                    );
+                }
+                let outer_w = wr.right - wr.left;
+                let outer_h = wr.bottom - wr.top;
+                let (cx, cy) = unsafe {
+                    (
+                        ((GetSystemMetrics(SM_CXSCREEN) - outer_w) / 2).max(20),
+                        ((GetSystemMetrics(SM_CYSCREEN) - outer_h) / 2).max(20),
+                    )
+                };
+                shell_win32::clear_card_region(self.hwnd);
+                shell_win32::set_window_chrome(self.hwnd, true, self.config.theme_preset.is_dark());
+                shell_win32::enable_dwm_rounded_corners(self.hwnd);
+                shell_win32::set_taskbar_visible(self.hwnd, true);
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND::default(),
+                        cx,
+                        cy,
+                        outer_w,
+                        outer_h,
+                        SWP_NOZORDER,
+                    );
+                    let _ = ShowWindow(self.hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(self.hwnd);
+                }
+                self.sync_client_size();
+                self.suppress_focus_loss = false;
+                self.state.focused = true;
+                self.reset_caret_blink();
+                self.dispatch_query();
+                self.invalidate();
+            }
+            UiAction::ShowFloatingBar { focus } => {
+                self.suppress_focus_loss = true;
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.dpi = unsafe { GetDpiForWindow(self.floating_hwnd) as f32 };
+                let s = self.scale();
+                let card_h = self.state.anim_height;
+                self.width_dip = FLOATING_W;
+                self.height_dip = card_h;
+                let pw = (FLOATING_W * s).round() as i32;
+                let (cx, cy) = unsafe {
+                    (
+                        (GetSystemMetrics(SM_CXSCREEN) - pw) / 2,
+                        (GetSystemMetrics(SM_CYSCREEN) / 4).max(60),
+                    )
+                };
+                self.floating_x = cx;
+                self.floating_y = cy;
+                self.state.focused = focus;
+                self.invalidate();
+                if focus {
+                    shell_win32::force_foreground_topmost(self.floating_hwnd);
+                } else {
+                    unsafe {
+                        let _ = ShowWindow(self.floating_hwnd, SW_SHOW);
+                    }
+                }
+                self.suppress_focus_loss = false;
+                if focus {
+                    self.reset_caret_blink();
+                }
+                self.dispatch_query();
+                self.invalidate();
+            }
+            UiAction::FocusFloatingBar => {
+                shell_win32::force_foreground_topmost(self.floating_hwnd);
+                self.reset_caret_blink();
+                self.invalidate();
+            }
+            UiAction::QueryChanged => {
+                self.last_user_activity = Instant::now();
+                self.reset_caret_blink();
+                self.start_anim_timer();
+                self.dispatch_query();
+                self.invalidate();
+            }
+        }
+    }
+
+    fn launch_selected(&mut self) {
+        if let Some(path) = self.state.selected_full_path() {
+            match shell_win32::open_file(self.hwnd, &path) {
+                Ok(()) => {
+                    let act = self.state.on_launch_result(true, None);
+                    self.apply_action(act);
+                }
+                Err(msg) => {
+                    let act = self.state.on_launch_result(false, Some(msg));
+                    self.apply_action(act);
+                }
+            }
+            self.invalidate();
+        }
+    }
+
+    fn handle_pipe_messages(&mut self) {
+        while let Ok(msg) = self.pipe.msg_rx.try_recv() {
+            match msg {
+                PipeMsg::Connected => {
+                    self.state.connected = true;
+                    self.state.status_error = None;
+                    self.dispatch_query();
+                }
+                PipeMsg::Disconnected => {
+                    self.state.connected = false;
+                    self.query_in_flight = false;
+                    self.pending_scroll_query = false;
+                }
+                PipeMsg::Event(ev) => match ev {
+                    ServiceEvent::StatusReply {
+                        total_entries,
+                        scanning,
+                        paused,
+                        index_gen,
+                    } => {
+                        self.state.total_entries = total_entries;
+                        self.state.scanning = scanning;
+                        self.state.paused = paused;
+                        self.state.index_gen = index_gen;
+                    }
+                    ServiceEvent::ScanProgress {
+                        percent, entries, ..
+                    } => {
+                        self.state.scanning = percent < 100;
+                        self.state.scan_percent = percent;
+                        self.state.total_entries = entries;
+                    }
+                    ServiceEvent::IndexChanged {
+                        total_entries,
+                        index_gen,
+                    } => {
+                        // Buffer total_entries and do NOT wipe MetadataCache: applied smoothly
+                        // once the 350 ms debounce expires so neither dates nor Info bar flicker.
+                        self.pending_total_entries = Some(total_entries);
+                        self.state.index_gen = index_gen;
+                        if self.state.mode != WindowMode::Hidden {
+                            self.arm_index_refresh_debounce();
+                        }
+                    }
+                    ServiceEvent::QueryResult {
+                        gen_id,
+                        total_matches,
+                        rows,
+                    } => {
+                        if gen_id == self.state.query_gen {
+                            self.state.total_matches = total_matches;
+                            self.state.rows = rows;
+                            self.schedule_visible_metadata();
+                            self.sort_visible_by_modified_if_needed();
+                            if self.state.selected_row >= self.state.rows.len() {
+                                self.state.selected_row = 0;
+                            }
+                            self.query_in_flight = false;
+                            if self.pending_scroll_query {
+                                self.dispatch_query();
+                            }
+                        }
+                    }
+                    ServiceEvent::Error { message } => {
+                        self.state.status_error = Some(message);
+                    }
+                },
+            }
+        }
+        self.invalidate();
+    }
+
+    fn handle_click(&mut self, dip_x: f32, dip_y: f32, double: bool) {
+        let hit = self.renderer.hit_test(dip_x, dip_y);
+        match hit {
+            HitTarget::MenuHeader(idx) => {
+                self.state.settings_open = false;
+                self.state.capturing_hotkey = false;
+                self.state.open_menu = if self.state.open_menu == Some(idx) {
+                    None
+                } else {
+                    self.state.anim_overlay_alpha = 0.0;
+                    Some(idx)
+                };
+                self.start_anim_timer();
+                self.invalidate();
+            }
+            HitTarget::MenuItem(m, i) => {
+                self.state.open_menu = None;
+                match (m, i) {
+                    (0, 0) => self.launch_selected(),
+                    (0, 1) => self.pipe.send(ClientRequest::Rescan),
+                    (0, 2) => {
+                        self.state.mode = WindowMode::Hidden;
+                        self.apply_action(UiAction::HideWindow);
+                    }
+                    (0, 3) => unsafe { PostQuitMessage(0) },
+                    (1, 0) => {
+                        let act = self.state.on_global_hotkey();
+                        self.apply_action(act);
+                    }
+                    (1, 1) => self.toggle_maximize(),
+                    (2, 0) => self.set_filter(FilterKind::All),
+                    (2, 1) => self.set_filter(FilterKind::FoldersOnly),
+                    (2, 2) => self.set_filter(FilterKind::FilesOnly),
+                    (2, 3) => {
+                        self.config.omit_noisy_paths = !self.config.omit_noisy_paths;
+                        let _ = self.config.save_to(&self.config_path);
+                        self.state.query_gen += 1;
+                        self.state.scroll_offset = 0;
+                        self.state.selected_row = 0;
+                        self.state.has_user_selection = false;
+                        self.dispatch_query();
+                    }
+                    (3, 0) => self.state.settings_open = true,
+                    (3, 1) => {
+                        let next = !self.state.paused;
+                        self.state.paused = next;
+                        self.pipe.send(ClientRequest::SetPaused(next));
+                    }
+                    _ => {}
+                }
+                self.invalidate();
+            }
+            HitTarget::BtnMore => {
+                self.state.open_menu = None;
+                self.state.settings_open = !self.state.settings_open;
+                if self.state.settings_open {
+                    self.state.anim_overlay_alpha = 0.0;
+                    self.start_anim_timer();
+                }
+                self.invalidate();
+            }
+            HitTarget::BtnClear => {
+                let act = self.state.on_clear_button();
+                self.apply_action(act);
+            }
+            HitTarget::ColHeader(col) => {
+                let act = self.state.toggle_sort(col);
+                if col == SortColumn::Modified {
+                    self.sort_visible_by_modified_if_needed();
+                    self.invalidate();
+                } else {
+                    self.apply_action(act);
+                }
+            }
+            HitTarget::ColDivider(div_idx) => {
+                self.dragging_col_div = Some(div_idx);
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+            HitTarget::ScrollbarTrack | HitTarget::ScrollbarThumb => {
+                self.dragging_scrollbar = true;
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.scroll_to_dip_y(dip_y);
+            }
+            HitTarget::OverlayPanel => {}
+            HitTarget::OverlayBackdrop => {
+                self.state.open_menu = None;
+                self.state.settings_open = false;
+                self.set_capturing_hotkey(false);
+                self.invalidate();
+            }
+            HitTarget::ResultRow(idx) => {
+                self.state.open_menu = None;
+                self.state.selected_row = idx;
+                self.state.has_user_selection = true;
+                if let Some(row) = self.state.rows.get(idx) {
+                    let path = join_row_path(row);
+                    if self.meta.get_meta(&path).is_none() {
+                        self.meta.request_single(path);
+                    }
+                }
+                self.start_anim_timer();
+                if double {
+                    self.launch_selected();
+                } else {
+                    self.invalidate();
+                }
+            }
+            HitTarget::SettingsTheme(preset) => {
+                self.config.apply_preset(preset);
+                shell_win32::set_window_chrome(
+                    self.hwnd,
+                    self.state.mode == WindowMode::MainWindow,
+                    preset.is_dark(),
+                );
+                let _ = self.config.save_to(&self.config_path);
+                self.invalidate();
+            }
+            HitTarget::SettingsLang(lang) => {
+                self.config.language = lang;
+                self.strings = resolve_strings(lang);
+                let _ = self.config.save_to(&self.config_path);
+                self.invalidate();
+            }
+            HitTarget::SettingsHotkey => {
+                let next = !self.state.capturing_hotkey;
+                self.set_capturing_hotkey(next);
+            }
+            HitTarget::SettingsToggleStartup => {
+                self.config.start_with_windows = !self.config.start_with_windows;
+                shell_win32::sync_start_with_windows(self.config.start_with_windows);
+                let _ = self.config.save_to(&self.config_path);
+                self.invalidate();
+            }
+            HitTarget::SettingsOpenFloating => {
+                self.state.settings_open = false;
+                self.state.capturing_hotkey = false;
+                let act = self.state.on_global_hotkey();
+                self.apply_action(act);
+            }
+            HitTarget::SettingsClose => {
+                self.state.settings_open = false;
+                self.set_capturing_hotkey(false);
+                self.invalidate();
+            }
+            _ => {
+                if self.state.open_menu.is_some() {
+                    self.state.open_menu = None;
+                    self.invalidate();
+                }
+            }
+        }
+    }
+
+    fn scroll_to_dip_y(&mut self, dip_y: f32) {
+        let sb = self.renderer.scrollbar;
+        if !sb.visible || sb.track_h <= sb.thumb_h {
+            return;
+        }
+        let usable = (sb.track_h - sb.thumb_h).max(1.0);
+        let rel = (dip_y - sb.track_y - sb.thumb_h * 0.5).clamp(0.0, usable);
+        let frac = rel / usable;
+        let new_offset = sb.frac_to_offset(frac);
+        if new_offset != self.state.scroll_offset {
+            self.state.scroll_offset = new_offset;
+            self.request_scroll_query();
+        }
+    }
+
+    fn set_filter(&mut self, filter: FilterKind) {
+        self.state.filter = filter;
+        self.state.query_gen += 1;
+        self.state.selected_row = 0;
+        self.state.has_user_selection = false;
+        self.state.scroll_offset = 0;
+        self.dispatch_query();
+    }
+
+    fn toggle_maximize(&mut self) {
+        self.state.maximized = !self.state.maximized;
+        unsafe {
+            let cmd = if self.state.maximized {
+                SC_MAXIMIZE
+            } else {
+                SC_RESTORE
+            };
+            SendMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
+        }
+    }
+
+    fn execute_shortcut(&mut self, hwnd: HWND, cmd: ShortcutCommand) -> Option<String> {
+        use ShortcutCommand as C;
+        match cmd {
+            C::SelectAll => {
+                self.state.select_all();
+                self.reset_caret_blink();
+                self.invalidate();
+            }
+            C::Copy => {
+                if let Some(sel) = self.state.selected_text().map(str::to_string) {
+                    shell_win32::set_clipboard_text(hwnd, &sel);
+                } else if let Some(path) = self.state.selected_full_path() {
+                    shell_win32::set_clipboard_text(hwnd, &path);
+                }
+            }
+            C::Cut => {
+                let (cut, act) = self.state.cut_selected_text();
+                if let Some(txt) = cut {
+                    shell_win32::set_clipboard_text(hwnd, &txt);
+                }
+                self.apply_action(act);
+            }
+            C::Paste => {
+                if let Some(clip) = shell_win32::get_clipboard_text(hwnd) {
+                    let clean = clip.replace(['\r', '\n'], " ");
+                    let act = self.state.insert_text(&clean);
+                    self.apply_action(act);
+                }
+            }
+            C::DeleteBack => {
+                let act = self.state.delete_back();
+                self.apply_action(act);
+            }
+            C::DeleteForward => {
+                let act = self.state.delete_forward();
+                self.apply_action(act);
+            }
+            C::DeleteWordBack => {
+                let act = self.state.delete_word_back();
+                self.apply_action(act);
+            }
+            C::MoveCursorLeft { select } => {
+                self.state.move_cursor_left(select);
+                self.reset_caret_blink();
+                self.invalidate();
+            }
+            C::MoveCursorRight { select } => {
+                self.state.move_cursor_right(select);
+                self.reset_caret_blink();
+                self.invalidate();
+            }
+            C::MoveCursorHome { select } => {
+                self.state.move_cursor_home(select);
+                self.reset_caret_blink();
+                self.invalidate();
+            }
+            C::MoveCursorEnd { select } => {
+                self.state.move_cursor_end(select);
+                self.reset_caret_blink();
+                self.invalidate();
+            }
+            C::MoveSelection(delta) => {
+                let vis = self.renderer.visible_rows.max(1);
+                let max_off = self.renderer.scrollbar.max_offset.min(u32::MAX as u64) as u32;
+                if delta > 0
+                    && self.state.mode == WindowMode::MainWindow
+                    && self.state.selected_row + 1 >= vis.min(self.state.rows.len())
+                    && self.state.scroll_offset < max_off
+                {
+                    self.state.scroll_offset = self.state.scroll_offset.saturating_add(1).min(max_off);
+                    self.state.has_user_selection = true;
+                    self.request_scroll_query();
+                } else if delta < 0
+                    && self.state.mode == WindowMode::MainWindow
+                    && self.state.selected_row == 0
+                    && self.state.scroll_offset > 0
+                {
+                    self.state.scroll_offset = self.state.scroll_offset.saturating_sub(1);
+                    self.state.has_user_selection = true;
+                    self.request_scroll_query();
+                } else {
+                    self.state.move_selection(delta);
+                    self.start_anim_timer();
+                    self.invalidate();
+                }
+            }
+            C::PageMove(dir) => {
+                let step = self.renderer.visible_rows.max(1) as u32;
+                let max_off = self.renderer.scrollbar.max_offset.min(u32::MAX as u64) as u32;
+                let next = if dir > 0 {
+                    self.state.scroll_offset.saturating_add(step).min(max_off)
+                } else {
+                    self.state.scroll_offset.saturating_sub(step)
+                };
+                if next != self.state.scroll_offset {
+                    self.state.scroll_offset = next;
+                    self.state.has_user_selection = true;
+                    self.request_scroll_query();
+                } else {
+                    let target = if dir > 0 {
+                        self.state.rows.len().saturating_sub(1)
+                    } else {
+                        0
+                    };
+                    self.state.selected_row = target;
+                    self.state.has_user_selection = true;
+                    self.start_anim_timer();
+                    self.invalidate();
+                }
+            }
+            C::JumpToStart => {
+                self.state.selected_row = 0;
+                self.state.has_user_selection = true;
+                if self.state.scroll_offset != 0 {
+                    self.state.scroll_offset = 0;
+                    self.request_scroll_query();
+                } else {
+                    self.start_anim_timer();
+                    self.invalidate();
+                }
+            }
+            C::JumpToEnd => {
+                let max_off = self.renderer.scrollbar.max_offset.min(u32::MAX as u64) as u32;
+                self.state.has_user_selection = true;
+                if self.state.scroll_offset != max_off {
+                    self.state.scroll_offset = max_off;
+                    self.state.selected_row = self.renderer.visible_rows.saturating_sub(1);
+                    self.request_scroll_query();
+                } else {
+                    self.state.selected_row = self.state.rows.len().saturating_sub(1);
+                    self.start_anim_timer();
+                    self.invalidate();
+                }
+            }
+            C::OpenSelected => {
+                self.launch_selected();
+            }
+            C::RevealInFolder => {
+                if let Some(path) = self.state.selected_full_path() {
+                    shell_win32::reveal_in_folder(hwnd, &path);
+                }
+            }
+            C::CopySelectedPath => {
+                if let Some(path) = self.state.selected_full_path() {
+                    shell_win32::set_clipboard_text(hwnd, &path);
+                }
+            }
+            C::OpenContextMenu => {
+                if let Some(path) = self.state.selected_full_path() {
+                    self.state.context_menu_open = true;
+                    self.invalidate();
+                    return Some(path);
+                }
+            }
+            C::FocusAndSelectAll => {
+                self.state.open_menu = None;
+                self.state.settings_open = false;
+                self.state.capturing_hotkey = false;
+                self.state.select_all();
+                self.reset_caret_blink();
+                self.invalidate();
+            }
+            C::RescanIndex => {
+                self.pipe.send(ClientRequest::Rescan);
+            }
+            C::ToggleSettings => {
+                if self.state.mode == WindowMode::MainWindow {
+                    self.state.open_menu = None;
+                    self.state.settings_open = !self.state.settings_open;
+                    self.state.capturing_hotkey = false;
+                    if self.state.settings_open {
+                        self.state.anim_overlay_alpha = 0.0;
+                        self.start_anim_timer();
+                    }
+                    self.invalidate();
+                }
+            }
+            C::ToggleMaximize => {
+                if self.state.mode == WindowMode::MainWindow {
+                    self.toggle_maximize();
+                }
+            }
+            C::Escape => {
+                let act = self.state.on_escape();
+                self.apply_action(act);
+                self.invalidate();
+            }
+        }
+        None
+    }
+}
+
+fn win32_vk_to_logical(vk: u16) -> Option<LogicalKey> {
+    match vk {
+        0x41..=0x5A => Some(LogicalKey::Char((vk as u8) as char)),
+        v if v == VK_OEM_COMMA.0 => Some(LogicalKey::Char(',')),
+        v if v == VK_RETURN.0 => Some(LogicalKey::Enter),
+        v if v == VK_ESCAPE.0 => Some(LogicalKey::Escape),
+        v if v == VK_BACK.0 => Some(LogicalKey::Backspace),
+        v if v == VK_DELETE.0 => Some(LogicalKey::Delete),
+        v if v == VK_LEFT.0 => Some(LogicalKey::Left),
+        v if v == VK_RIGHT.0 => Some(LogicalKey::Right),
+        v if v == VK_UP.0 => Some(LogicalKey::Up),
+        v if v == VK_DOWN.0 => Some(LogicalKey::Down),
+        v if v == VK_HOME.0 => Some(LogicalKey::Home),
+        v if v == VK_END.0 => Some(LogicalKey::End),
+        v if v == VK_PRIOR.0 => Some(LogicalKey::PageUp),
+        v if v == VK_NEXT.0 => Some(LogicalKey::PageDown),
+        v if v == VK_F5.0 => Some(LogicalKey::F5),
+        v if v == VK_F10.0 => Some(LogicalKey::F10),
+        v if v == VK_F11.0 => Some(LogicalKey::F11),
+        v if v == VK_APPS.0 => Some(LogicalKey::ContextMenu),
+        _ => None,
+    }
+}
+
+fn loword_i16(lparam: LPARAM) -> f32 {
+    (lparam.0 as i16) as f32
+}
+
+fn hiword_i16(lparam: LPARAM) -> f32 {
+    ((lparam.0 >> 16) as i16) as f32
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(res) = shell_win32::handle_context_menu_msg(msg, wparam, lparam) {
+        return res;
+    }
+
+    // Check dynamic single-instance restore message
+    let mut is_restore = false;
+    RUNTIME.with(|cell| {
+        if let Ok(guard) = cell.try_borrow() {
+            if let Some(rt) = guard.as_ref() {
+                if msg == rt.restore_msg && msg != 0 {
+                    is_restore = true;
+                }
+            }
+        }
+    });
+    if is_restore {
+        RUNTIME.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(rt) = guard.as_mut() {
+                    let act = rt.state.on_open_main_window();
+                    rt.apply_action(act);
+                }
+            }
+        });
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        if hwnd == rt.hwnd {
+                            rt.renderer.paint(
+                                &rt.state,
+                                &rt.config,
+                                rt.strings,
+                                &rt.meta,
+                                rt.width_dip,
+                                rt.height_dip,
+                                rt.hover,
+                            );
+                        }
+                    }
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        if hwnd != rt.hwnd {
+                            return;
+                        }
+                        let mut rc = RECT::default();
+                        if GetClientRect(hwnd, &mut rc).is_ok() {
+                            rt.dpi = GetDpiForWindow(hwnd) as f32;
+                            let s = rt.scale();
+                            let pw = (rc.right - rc.left).max(1) as u32;
+                            let ph = (rc.bottom - rc.top).max(1) as u32;
+                            rt.width_dip = pw as f32 / s;
+                            rt.height_dip = ph as f32 / s;
+                            rt.renderer.resize(pw, ph, rt.dpi);
+                            rt.invalidate();
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = lparam.0 as *mut MINMAXINFO;
+            if !mmi.is_null() {
+                let mut min_w = 520;
+                let mut min_h = 360;
+                RUNTIME.with(|cell| {
+                    if let Ok(guard) = cell.try_borrow() {
+                        if let Some(rt) = guard.as_ref() {
+                            if rt.state.mode == WindowMode::MainWindow {
+                                let s = rt.scale();
+                                min_w = (520.0 * s).round() as i32;
+                                min_h = (360.0 * s).round() as i32;
+                            } else {
+                                min_w = 100;
+                                min_h = 40;
+                            }
+                        }
+                    }
+                });
+                (*mmi).ptMinTrackSize.x = min_w;
+                (*mmi).ptMinTrackSize.y = min_h;
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_NCHITTEST => {
+            let mut grip = false;
+            RUNTIME.with(|cell| {
+                if let Ok(guard) = cell.try_borrow() {
+                    if let Some(rt) = guard.as_ref() {
+                        if rt.state.mode == WindowMode::MainWindow && !rt.state.maximized {
+                            let mut wr = RECT::default();
+                            if GetWindowRect(hwnd, &mut wr).is_ok() {
+                                let px = loword_i16(lparam) as i32;
+                                let py = hiword_i16(lparam) as i32;
+                                let g = (22.0 * rt.scale()).round() as i32;
+                                if px >= wr.right - g && py >= wr.bottom - g {
+                                    grip = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            if grip {
+                return LRESULT(HTBOTTOMRIGHT as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_TIMER => {
+            let timer_id = wparam.0;
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        if timer_id == CARET_TIMER_ID {
+                            rt.state.caret_visible = !rt.state.caret_visible;
+                            rt.invalidate();
+                        } else if timer_id == META_TIMER_ID {
+                            if rt.dragging_scrollbar {
+                                SetTimer(hwnd, META_TIMER_ID, 90, None);
+                            } else {
+                                let _ = KillTimer(hwnd, META_TIMER_ID);
+                                rt.request_visible_metadata();
+                            }
+                        } else if timer_id == REFRESH_TIMER_ID {
+                            if rt.dragging_scrollbar
+                                || rt.dragging_col_div.is_some()
+                                || rt.last_user_activity.elapsed() < Duration::from_millis(350)
+                            {
+                                SetTimer(hwnd, REFRESH_TIMER_ID, 350, None);
+                            } else {
+                                let _ = KillTimer(hwnd, REFRESH_TIMER_ID);
+                                if let Some(total) = rt.pending_total_entries.take() {
+                                    rt.state.total_entries = total;
+                                }
+                                if rt.dirty_index_refresh {
+                                    rt.dirty_index_refresh = false;
+                                    if rt.state.mode != WindowMode::Hidden {
+                                        rt.dispatch_query();
+                                    }
+                                }
+                            }
+                        } else if timer_id == ANIM_TIMER_ID {
+                            let now = Instant::now();
+                            let dt_ms = rt
+                                .anim_last_tick
+                                .map(|prev| {
+                                    (now.saturating_duration_since(prev).as_secs_f32() * 1000.0)
+                                        .clamp(1.0, 50.0)
+                                })
+                                .unwrap_or(16.0);
+                            rt.anim_last_tick = Some(now);
+                            let animating = rt.state.tick_animation(dt_ms);
+                            rt.invalidate();
+                            if !animating {
+                                rt.anim_last_tick = None;
+                                let _ = KillTimer(hwnd, ANIM_TIMER_ID);
+                            }
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_PIPE_EVENT => {
+            RUNTIME.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    rt.handle_pipe_messages();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_METADATA_READY => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        rt.sort_visible_by_modified_if_needed();
+                        rt.invalidate();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == shell_win32::GLOBAL_HOTKEY_ID {
+                RUNTIME.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(rt) = guard.as_mut() {
+                            if !rt.state.capturing_hotkey {
+                                let act = rt.state.on_global_hotkey();
+                                rt.apply_action(act);
+                            }
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_WAKE => {
+            let mut should_quit = false;
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        let menu_events: Vec<MenuEvent> = rt.tray_menu_rx.try_iter().collect();
+                        for ev in menu_events {
+                            if ev.id == rt.tray_id_open {
+                                let act = rt.state.on_open_main_window();
+                                rt.apply_action(act);
+                            } else if ev.id == rt.tray_id_float {
+                                let act = rt.state.on_global_hotkey();
+                                rt.apply_action(act);
+                            } else if ev.id == rt.tray_id_exit {
+                                should_quit = true;
+                            }
+                        }
+                        let icon_events: Vec<TrayIconEvent> = rt.tray_icon_rx.try_iter().collect();
+                        for ev in icon_events {
+                            if matches!(ev, TrayIconEvent::DoubleClick { .. }) {
+                                let act = rt.state.on_open_main_window();
+                                rt.apply_action(act);
+                            }
+                        }
+                    }
+                }
+            });
+            if should_quit {
+                shell_win32::unregister_global_hotkey(hwnd);
+                PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        rt.state.focused = true;
+                        rt.reset_caret_blink();
+                        rt.invalidate();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        let is_active_hwnd = match rt.state.mode {
+                            WindowMode::MainWindow => hwnd == rt.hwnd,
+                            WindowMode::FloatingBar => hwnd == rt.floating_hwnd,
+                            WindowMode::Hidden => false,
+                        };
+                        if is_active_hwnd && !rt.suppress_focus_loss {
+                            rt.stop_caret_blink();
+                            let act = rt.state.on_focus_lost();
+                            rt.apply_action(act);
+                            rt.invalidate();
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wparam.0 as u16;
+            let mut handled = false;
+            let mut ctx_menu_path: Option<String> = None;
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                        let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                        let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+
+                        if rt.state.capturing_hotkey {
+                            handled = true;
+                            if vk == VK_ESCAPE.0 {
+                                rt.set_capturing_hotkey(false);
+                            } else if let Some(key_name) = shell_win32::vk_to_key_name(vk) {
+                                if alt || ctrl || shift {
+                                    rt.apply_new_hotkey(HotkeyConfig {
+                                        alt,
+                                        ctrl,
+                                        shift,
+                                        key: key_name,
+                                    });
+                                }
+                            }
+                            return;
+                        }
+
+                        if msg == WM_SYSKEYDOWN {
+                            return;
+                        }
+                        if let Some(logical) = win32_vk_to_logical(vk) {
+                            let ev = KeyEvent {
+                                key: logical,
+                                primary: ctrl,
+                                word_mod: ctrl,
+                                shift,
+                            };
+                            if let Some(cmd) = resolve_shortcut(ev) {
+                                handled = true;
+                                ctx_menu_path = rt.execute_shortcut(hwnd, cmd);
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some(path) = ctx_menu_path {
+                let _ = shell_win32::show_context_menu(hwnd, &path);
+                RUNTIME.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(rt) = guard.as_mut() {
+                            rt.state.context_menu_open = false;
+                            rt.invalidate();
+                        }
+                    }
+                });
+            }
+            if handled {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_SYSCHAR => {
+            let mut swallow = false;
+            RUNTIME.with(|cell| {
+                if let Ok(guard) = cell.try_borrow() {
+                    if let Some(rt) = guard.as_ref() {
+                        swallow = rt.state.capturing_hotkey;
+                    }
+                }
+            });
+            if swallow {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_CHAR => {
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            if !ctrl {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    if !ch.is_control() {
+                        RUNTIME.with(|cell| {
+                            if let Ok(mut guard) = cell.try_borrow_mut() {
+                                if let Some(rt) = guard.as_mut() {
+                                    if rt.state.capturing_hotkey {
+                                        return;
+                                    }
+                                    let mut buf = [0u8; 4];
+                                    let act = rt.state.insert_text(ch.encode_utf8(&mut buf));
+                                    rt.apply_action(act);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        let s = rt.scale();
+                        let dip_x = loword_i16(lparam) / s;
+                        let dip_y = hiword_i16(lparam) / s;
+                        if rt.dragging_scrollbar {
+                            rt.scroll_to_dip_y(dip_y);
+                        } else if let Some(div_idx) = rt.dragging_col_div {
+                            let tw = rt.renderer.table_w.max(300.0);
+                            let rel = ((dip_x - rt.renderer.table_x) / tw).clamp(0.15, 0.85);
+                            if div_idx == 0 {
+                                let max_name = (1.0 - rt.state.col_loc_ratio - 0.15).max(0.18);
+                                rt.state.col_name_ratio = rel.clamp(0.15, max_name);
+                            } else {
+                                let new_loc = (rel - rt.state.col_name_ratio).clamp(0.15, 0.70);
+                                if rt.state.col_name_ratio + new_loc <= 0.85 {
+                                    rt.state.col_loc_ratio = new_loc;
+                                }
+                            }
+                            rt.invalidate();
+                        } else {
+                            let hit = rt.renderer.hit_test(dip_x, dip_y);
+                            if matches!(hit, HitTarget::ColDivider(_)) {
+                                if let Ok(c) = LoadCursorW(None, IDC_SIZEWE) {
+                                    SetCursor(c);
+                                }
+                            }
+                            if let (Some(cur_m), HitTarget::MenuHeader(next_m)) =
+                                (rt.state.open_menu, hit)
+                            {
+                                if cur_m != next_m {
+                                    rt.state.open_menu = Some(next_m);
+                                    rt.hover = hit;
+                                    rt.invalidate();
+                                    return;
+                                }
+                            }
+                            if hit != rt.hover {
+                                rt.hover = hit;
+                                rt.invalidate();
+                            }
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        if rt.dragging_scrollbar || rt.dragging_col_div.is_some() {
+                            rt.dragging_scrollbar = false;
+                            rt.dragging_col_div = None;
+                            let _ = ReleaseCapture();
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            RUNTIME.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    let s = rt.scale();
+                    rt.handle_click(loword_i16(lparam) / s, hiword_i16(lparam) / s, false);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            RUNTIME.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    let s = rt.scale();
+                    rt.handle_click(loword_i16(lparam) / s, hiword_i16(lparam) / s, true);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let mut path_to_show = None;
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        if rt.state.open_menu.is_some() || rt.state.settings_open {
+                            return;
+                        }
+                        let s = rt.scale();
+                        if let HitTarget::ResultRow(idx) =
+                            rt.renderer.hit_test(loword_i16(lparam) / s, hiword_i16(lparam) / s)
+                        {
+                            rt.state.selected_row = idx;
+                            rt.state.has_user_selection = true;
+                            rt.state.context_menu_open = true;
+                            path_to_show = rt.state.selected_full_path();
+                            rt.invalidate();
+                        }
+                    }
+                }
+            });
+            if let Some(path) = path_to_show {
+                let _ = shell_win32::show_context_menu(hwnd, &path);
+                RUNTIME.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(rt) = guard.as_mut() {
+                            rt.state.context_menu_open = false;
+                            rt.invalidate();
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as i32;
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        if rt.state.open_menu.is_some() || rt.state.settings_open {
+                            return;
+                        }
+                        if (rt.wheel_accum > 0 && delta < 0) || (rt.wheel_accum < 0 && delta > 0) {
+                            rt.wheel_accum = 0;
+                        }
+                        rt.wheel_accum += delta;
+                        // 120 = 1 standard wheel notch = 3 rows -> 40 delta units per row
+                        let rows_step = rt.wheel_accum / 40;
+                        if rows_step != 0 {
+                            rt.wheel_accum -= rows_step * 40;
+                            let max_off =
+                                rt.renderer.scrollbar.max_offset.min(u32::MAX as u64) as u32;
+                            let next = if rows_step < 0 {
+                                rt.state
+                                    .scroll_offset
+                                    .saturating_add((-rows_step) as u32)
+                                    .min(max_off)
+                            } else {
+                                rt.state.scroll_offset.saturating_sub(rows_step as u32)
+                            };
+                            if next != rt.state.scroll_offset {
+                                rt.state.scroll_offset = next;
+                                rt.request_scroll_query();
+                            }
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // Intercept close -> hide to system tray
+            RUNTIME.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    rt.state.mode = WindowMode::Hidden;
+                    rt.apply_action(UiAction::HideWindow);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            shell_win32::unregister_global_hotkey(hwnd);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn main() -> windows::core::Result<()> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let restore_msg = RegisterWindowMessageW(w!("RustEverythingUI_RestoreMain"));
+        let _mutex = CreateMutexW(None, false, w!("Local\\RustEverythingUI_SingleInstance"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = PostMessageW(HWND_BROADCAST, restore_msg, WPARAM(0), LPARAM(0));
+            return Ok(());
+        }
+
+        let start_minimized = std::env::args().any(|a| a == "--minimized");
+        let config_path = AppConfig::default_path();
+        let config = AppConfig::load_from(&config_path);
+        let strings = resolve_strings(config.language);
+
+        let hinstance = GetModuleHandleW(None)?;
+        let class_name = w!("RustEverythingMainClass");
+        let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let (mw, mh) = default_main_size();
+        let hwnd = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            class_name,
+            w!("FeatherFind"),
+            WS_OVERLAPPEDWINDOW,
+            100,
+            100,
+            mw as i32,
+            mh as i32,
+            None,
+            None,
+            hinstance,
+            None,
+        )?;
+
+        // Dedicated WS_EX_LAYERED HWND for the FloatingBar (never bound to HwndRenderTarget,
+        // so UpdateLayeredWindow renders true 8-bit per-pixel antialiased curves cleanly).
+        let floating_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class_name,
+            w!("FeatherFind Quick Search"),
+            WS_POPUP,
+            0,
+            0,
+            FLOATING_W as i32,
+            46,
+            None,
+            None,
+            hinstance,
+            None,
+        )?;
+
+        let dpi = GetDpiForWindow(hwnd) as f32;
+        let renderer = Renderer::new(hwnd, dpi)?;
+        let hwnd_raw = hwnd.0 as usize;
+
+        // Tray menu & wake handlers
+        let tray_menu = Menu::new();
+        let item_open = MenuItem::new(strings.tray_open, true, None);
+        let item_float = MenuItem::new(strings.tray_quick_search, true, None);
+        let item_exit = MenuItem::new(strings.tray_exit, true, None);
+        let tray_id_open = item_open.id().clone();
+        let tray_id_float = item_float.id().clone();
+        let tray_id_exit = item_exit.id().clone();
+        let _ = tray_menu.append(&item_open);
+        let _ = tray_menu.append(&item_float);
+        let _ = tray_menu.append(&item_exit);
+
+        let tray = icons::load_tray_icon().ok().and_then(|ic| {
+            TrayIconBuilder::new()
+                .with_menu(Box::new(tray_menu))
+                .with_tooltip("FeatherFind")
+                .with_icon(ic)
+                .build()
+                .ok()
+        });
+
+        let (tray_menu_tx, tray_menu_rx) = mpsc::channel::<MenuEvent>();
+        let (tray_icon_tx, tray_icon_rx) = mpsc::channel::<TrayIconEvent>();
+
+        MenuEvent::set_event_handler(Some(move |ev| {
+            let _ = tray_menu_tx.send(ev);
+            let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_TRAY_WAKE, WPARAM(0), LPARAM(0));
+        }));
+        TrayIconEvent::set_event_handler(Some(move |ev| {
+            let _ = tray_icon_tx.send(ev);
+            let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_TRAY_WAKE, WPARAM(0), LPARAM(0));
+        }));
+
+        // Native Win32 Global Hotkey directly on hwnd (receives WM_HOTKEY even when hidden in tray)
+        let mut hk_error = None;
+        if let Err(e) = shell_win32::register_global_hotkey(hwnd, &config.hotkey) {
+            hk_error = Some(format!(
+                "Atajo {} ocupado ({e}); cámbialo en Configuración",
+                config.hotkey.display_label()
+            ));
+        }
+
+        let pipe = PipeClient::start(hwnd_raw);
+        let meta = MetadataCache::new(hwnd_raw);
+        let initial_mode = if start_minimized {
+            WindowMode::Hidden
+        } else {
+            WindowMode::MainWindow
+        };
+        let mut state = AppState::new(initial_mode);
+        state.status_error = hk_error;
+
+        let mut rt = UiRuntime {
+            hwnd,
+            floating_hwnd,
+            dpi,
+            width_dip: mw,
+            height_dip: mh,
+            floating_x: 0,
+            floating_y: 0,
+            hover: HitTarget::None,
+            dragging_scrollbar: false,
+            dragging_col_div: None,
+            wheel_accum: 0,
+            query_in_flight: false,
+            pending_scroll_query: false,
+            dirty_index_refresh: false,
+            pending_total_entries: None,
+            last_user_activity: Instant::now(),
+            anim_last_tick: None,
+            suppress_focus_loss: false,
+            restore_msg,
+            config_path,
+            config,
+            strings,
+            state,
+            renderer,
+            pipe,
+            meta,
+            _tray: tray,
+            tray_menu_rx,
+            tray_icon_rx,
+            tray_id_open,
+            tray_id_float,
+            tray_id_exit,
+        };
+
+        if start_minimized {
+            rt.apply_action(UiAction::HideWindow);
+        } else {
+            rt.apply_action(UiAction::ShowMainWindow);
+        }
+
+        RUNTIME.with(|cell| *cell.borrow_mut() = Some(rt));
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        RUNTIME.with(|cell| *cell.borrow_mut() = None);
+        Ok(())
+    }
+}
