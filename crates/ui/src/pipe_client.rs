@@ -1,4 +1,4 @@
-use everything_core::ipc::{
+use file_index_core::ipc::{
     decode_frame, encode_frame, ClientRequest, ServiceEvent, MAX_FRAME_BYTES, PIPE_NAME,
 };
 use std::ffi::OsStr;

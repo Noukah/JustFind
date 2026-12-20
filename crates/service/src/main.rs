@@ -1,12 +1,12 @@
-use everything_core::ipc::{ServiceEvent, PIPE_NAME};
-use everything_service::ntfs::{
-    enumerate_fixed_ntfs_volumes, query_or_create_journal, read_usn_batch, scan_mft,
-    NtfsVolumeInfo, UsnReadStatus, VolumeHandle,
+use file_index_core::ipc::{ServiceEvent, PIPE_NAME};
+use ntfs_index_service::ntfs::{
+    enumerate_fixed_ntfs_volumes, estimate_mft_record_count, query_or_create_journal,
+    read_usn_batch, scan_mft, NtfsVolumeInfo, UsnReadStatus, VolumeHandle,
 };
-use everything_service::pipe_server::{
+use ntfs_index_service::pipe_server::{
     run_pipe_server, ServerContext, DEFAULT_RESCAN_COOLDOWN_SECS, PIPE_SDDL,
 };
-use everything_service::store::{MultiVolumeStore, VolumeStore};
+use ntfs_index_service::store::{MultiVolumeStore, VolumeStore};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -34,8 +34,8 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
-const SERVICE_NAME: &str = "RustEverythingService";
-const SERVICE_DISPLAY_NAME: &str = "Rust Everything Search Service";
+const SERVICE_NAME: &str = "NtfsIndexService";
+const SERVICE_DISPLAY_NAME: &str = "NTFS File Index Service";
 const DATA_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -49,7 +49,7 @@ fn data_dir_path() -> PathBuf {
     let base = std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("RustEverything")
+    base.join("NtfsFileSearch")
 }
 
 fn apply_data_dir_acl(path: &Path) -> windows::core::Result<()> {
@@ -108,7 +108,7 @@ fn cmd_install() -> Result<(), Box<dyn std::error::Error>> {
         account_password: None,
     };
     let service = manager.create_service(&service_info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)?;
-    let _ = service.set_description("Indexador NTFS ($MFT + USN Journal) para Rust Everything Search.");
+    let _ = service.set_description("Indexador NTFS ($MFT + USN Journal) para búsqueda local de archivos.");
     let _ = service.start(&[OsStr::new("run")]);
 
     println!("Servicio '{SERVICE_NAME}' instalado con arranque automático (SERVICE_AUTO_START).");
@@ -136,7 +136,7 @@ fn cmd_uninstall(purge_config: bool) -> Result<(), Box<dyn std::error::Error>> {
     }
     if purge_config {
         if let Some(appdata) = std::env::var_os("APPDATA") {
-            let cfg = PathBuf::from(appdata).join("RustEverything").join("config.toml");
+            let cfg = PathBuf::from(appdata).join("NtfsFileSearch").join("config.toml");
             let _ = std::fs::remove_file(cfg);
         }
         unsafe {
@@ -151,7 +151,7 @@ fn cmd_uninstall(purge_config: bool) -> Result<(), Box<dyn std::error::Error>> {
             )
             .is_ok()
             {
-                let val = to_wide("RustEverythingUI");
+                let val = to_wide("DesktopSearchUI");
                 let _ = RegDeleteValueW(hkey, PCWSTR(val.as_ptr()));
                 let _ = RegCloseKey(hkey);
             }
@@ -193,6 +193,7 @@ fn run_volume_worker(
         None => true,
     };
 
+    let prev_estimate = persisted.as_ref().map(|st| st.total_entries());
     if let Some(st) = persisted {
         if !needs_full_scan {
             let mut guard = ctx.store.write().unwrap();
@@ -213,10 +214,24 @@ fn run_volume_worker(
         }
         let drive = vol_info.drive_letter;
         let ctx_ref = &ctx;
+        let estimated_total = prev_estimate
+            .filter(|&n| n > 1_000)
+            .or_else(|| estimate_mft_record_count(&vol_handle));
+        let mut last_pct = 0u8;
         let res = scan_mft(&vol_handle, next_usn, &ctx.stop, |count| {
+            let pct = match estimated_total {
+                Some(est) if est > 0 => ((count.saturating_mul(98)) / est).clamp(1, 98) as u8,
+                _ => {
+                    // Graceful asymptotic fallback if volume IOCTL is unavailable
+                    let p = (count / 15_000).clamp(1, 95) as u8;
+                    p.max(last_pct)
+                }
+            };
+            let monotonic_pct = pct.max(last_pct).min(98);
+            last_pct = monotonic_pct;
             ctx_ref.broadcast(ServiceEvent::ScanProgress {
                 drive,
-                percent: 50,
+                percent: monotonic_pct,
                 entries: count,
             });
         });
@@ -360,8 +375,8 @@ fn run_service_body(stop: Arc<AtomicBool>, console_mode: bool) {
         workers.push(std::thread::spawn(move || run_volume_worker(v, d, c, rf)));
     }
 
-    // Always apply PIPE_SDDL so standard-user everything-ui can connect even when
-    // everything-service runs elevated in `console` mode.
+    // Always apply PIPE_SDDL so standard-user desktop-search-ui can connect even when
+    // ntfs-index-service runs elevated in `console` mode.
     let sddl = Some(PIPE_SDDL.to_string());
     if console_mode {
         println!("[service] Named Pipe listo en {PIPE_NAME} ({volume_count} volúmenes NTFS fijos)");
@@ -442,12 +457,12 @@ fn main() {
             }
         }
         Some("console") => {
-            println!("Ejecutando everything-service en modo consola (Ctrl+C para salir)...");
+            println!("Ejecutando ntfs-index-service en modo consola (Ctrl+C para salir)...");
             let stop = Arc::new(AtomicBool::new(false));
             run_service_body(stop, true);
         }
         _ => {
-            eprintln!("Uso: everything-service <install | uninstall [--purge-config] | run | console>");
+            eprintln!("Uso: ntfs-index-service <install | uninstall [--purge-config] | run | console>");
             std::process::exit(2);
         }
     }

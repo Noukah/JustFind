@@ -1,14 +1,14 @@
-use everything_core::ipc::{
+use file_index_core::ipc::{
     read_frame, write_frame, ClientRequest, FilterKind, ServiceEvent, SortColumn, SortOrder,
     MAX_FRAME_BYTES,
 };
-use everything_service::ntfs_parse::{
+use ntfs_index_service::ntfs_parse::{
     classify_usn_reason, encode_usn_v2_record, parse_usn_v2_buffer, ParsedUsnRecord, UsnAction,
     USN_REASON_CLOSE, USN_REASON_DATA_OVERWRITE, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
     USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
 };
-use everything_service::pipe_server::{run_pipe_server, ServerContext};
-use everything_service::store::{MultiVolumeStore, RawMftItem, VolumeStore};
+use ntfs_index_service::pipe_server::{run_pipe_server, ServerContext};
+use ntfs_index_service::store::{MultiVolumeStore, RawMftItem, VolumeStore};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -151,7 +151,7 @@ fn named_pipe_roundtrip_rescan_cooldown_and_oversized_rejection() {
         }),
     );
 
-    let pipe_name = format!(r"\\.\pipe\rust_everything_test_{}", std::process::id());
+    let pipe_name = format!(r"\\.\pipe\ntfs_index_test_{}", std::process::id());
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let srv_pipe = pipe_name.clone();
     let srv_ctx = Arc::clone(&ctx);

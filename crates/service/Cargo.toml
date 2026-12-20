@@ -1,10 +1,10 @@
 [package]
-name = "everything-service"
+name = "ntfs-index-service"
 edition.workspace = true
 version.workspace = true
 
 [dependencies]
-everything-core = { path = "../core" }
+file-index-core = { path = "../core" }
 tracing-subscriber = "0.3"
 windows-service = "0.7"
 windows = { workspace = true, features = [

@@ -43,25 +43,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const APP_NAME: &str = "FeatherFind";
+const APP_NAME: &str = "JustFind";
 const APP_VERSION: &str = "0.1.0";
-const DEFAULT_INSTALL_DIR: &str = r"C:\Program Files\RustEverything";
+const DEFAULT_INSTALL_DIR: &str = r"C:\Program Files\NtfsFileSearch";
 const UNINSTALL_REG_KEY: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustEverything";
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\NtfsFileSearch";
 const RUN_REG_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const START_MENU_SHORTCUT: &str =
-    r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Rust Everything.lnk";
+    r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\JustFind.lnk";
 
-const SERVICE_EXE: &[u8] = include_bytes!("../../../target/release/everything-service.exe");
-const UI_EXE: &[u8] = include_bytes!("../../../target/release/everything-ui.exe");
+const SERVICE_EXE: &[u8] = include_bytes!("../../../target/release/ntfs-index-service.exe");
+const UI_EXE: &[u8] = include_bytes!("../../../target/release/desktop-search-ui.exe");
 
-const TERMS_TEXT: &str = "TÉRMINOS Y CONDICIONES DE USO — RUST EVERYTHING SEARCH v0.1.0\r\n\
+const TERMS_TEXT: &str = "TÉRMINOS Y CONDICIONES DE USO — JUSTFIND v0.1.0\r\n\
 \r\n\
 1. Funcionamiento 100 % local y privado:\r\n\
 Esta aplicación indexa los nombres de archivos de tus discos NTFS localmente mediante la tabla maestra de archivos ($MFT) y el diario USN. No recopila telemetría ni envía información a internet.\r\n\
 \r\n\
 2. Privilegios del servicio NTFS:\r\n\
-Para leer la $MFT sin solicitar permisos cada vez que abres el buscador, se instala el servicio de Windows 'RustEverythingService'. La interfaz gráfica (everything-ui.exe) se ejecuta siempre como usuario estándar sin privilegios elevados.\r\n\
+Para leer la $MFT sin solicitar permisos cada vez que abres el buscador, se instala el servicio de Windows 'NtfsIndexService'. La interfaz gráfica (desktop-search-ui.exe) se ejecuta siempre como usuario estándar sin privilegios elevados.\r\n\
 \r\n\
 3. Aviso en equipos compartidos:\r\n\
 Al indexar desde la $MFT, los nombres y rutas de archivos de otros usuarios locales pueden aparecer en los resultados de búsqueda, aunque Windows mantiene intactos los permisos NTFS al intentar abrirlos.\r\n\
@@ -289,20 +289,20 @@ fn browse_for_folder(owner: HWND) -> Option<String> {
         }
         let len = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
         let mut picked = String::from_utf16_lossy(&path_buf[..len]);
-        if !picked.to_ascii_lowercase().ends_with("rusteverything") {
+        if !picked.to_ascii_lowercase().ends_with("ntfsfilesearch") {
             if !picked.ends_with('\\') {
                 picked.push('\\');
             }
-            picked.push_str("RustEverything");
+            picked.push_str("NtfsFileSearch");
         }
         Some(picked)
     }
 }
 
 fn stop_running_processes() {
-    let _ = run_hidden("sc", &["stop", "RustEverythingService"]);
-    let _ = run_hidden("taskkill", &["/F", "/IM", "everything-ui.exe"]);
-    let _ = run_hidden("taskkill", &["/F", "/IM", "everything-service.exe"]);
+    let _ = run_hidden("sc", &["stop", "NtfsIndexService"]);
+    let _ = run_hidden("taskkill", &["/F", "/IM", "desktop-search-ui.exe"]);
+    let _ = run_hidden("taskkill", &["/F", "/IM", "ntfs-index-service.exe"]);
     thread::sleep(Duration::from_millis(450));
 }
 
@@ -327,7 +327,7 @@ fn create_shortcut(lnk_path: &str, target_exe: &Path, work_dir: &str) {
 
 fn desktop_shortcut_path() -> String {
     let pub_dir = std::env::var("PUBLIC").unwrap_or_else(|_| r"C:\Users\Public".to_string());
-    format!(r"{pub_dir}\Desktop\Rust Everything.lnk")
+    format!(r"{pub_dir}\Desktop\JustFind.lnk")
 }
 
 fn report_progress(hwnd_raw: usize, pct: usize, msg: &str) {
@@ -359,14 +359,14 @@ fn run_install_worker(
         let dest = PathBuf::from(&install_dir);
         fs::create_dir_all(&dest).map_err(|e| format!("No se pudo crear {install_dir}: {e}"))?;
 
-        let svc_path = dest.join("everything-service.exe");
-        let ui_path = dest.join("everything-ui.exe");
-        let uninst_path = dest.join("RustEverything-Uninstall.exe");
+        let svc_path = dest.join("ntfs-index-service.exe");
+        let ui_path = dest.join("desktop-search-ui.exe");
+        let uninst_path = dest.join("FileSearch-Uninstall.exe");
 
         // Uninstall any previous service cleanly
         if let Some(old_dir) = get_reg_sz(HKEY_LOCAL_MACHINE, UNINSTALL_REG_KEY, "InstallLocation")
         {
-            let old_svc = PathBuf::from(old_dir).join("everything-service.exe");
+            let old_svc = PathBuf::from(old_dir).join("ntfs-index-service.exe");
             if old_svc.exists() {
                 let _ = run_hidden(&old_svc.to_string_lossy(), &["uninstall"]);
                 thread::sleep(Duration::from_millis(350));
@@ -378,9 +378,9 @@ fn run_install_worker(
 
         report_progress(hwnd_raw, 50, "Copiando archivos del buscador y servicio...");
         fs::write(&svc_path, SERVICE_EXE)
-            .map_err(|e| format!("No se pudo escribir everything-service.exe: {e}"))?;
+            .map_err(|e| format!("No se pudo escribir ntfs-index-service.exe: {e}"))?;
         fs::write(&ui_path, UI_EXE)
-            .map_err(|e| format!("No se pudo escribir everything-ui.exe: {e}"))?;
+            .map_err(|e| format!("No se pudo escribir desktop-search-ui.exe: {e}"))?;
         if let Ok(self_exe) = std::env::current_exe() {
             if self_exe != uninst_path {
                 let _ = fs::copy(&self_exe, &uninst_path);
@@ -389,7 +389,7 @@ fn run_install_worker(
 
         report_progress(hwnd_raw, 72, "Registrando e iniciando servicio NTFS...");
         if !run_hidden(&svc_path.to_string_lossy(), &["install"]) {
-            return Err("Falló el registro del servicio RustEverythingService.".to_string());
+            return Err("Falló el registro del servicio NtfsIndexService.".to_string());
         }
 
         report_progress(hwnd_raw, 88, "Creando accesos directos y registro...");
@@ -403,15 +403,15 @@ fn run_install_worker(
 
         if auto_start {
             let run_cmd = format!("\"{}\" --minimized", ui_path.display());
-            set_reg_sz(HKEY_LOCAL_MACHINE, RUN_REG_KEY, "RustEverythingUI", &run_cmd);
+            set_reg_sz(HKEY_LOCAL_MACHINE, RUN_REG_KEY, "DesktopSearchUI", &run_cmd);
         } else {
-            delete_reg_value(HKEY_LOCAL_MACHINE, RUN_REG_KEY, "RustEverythingUI");
+            delete_reg_value(HKEY_LOCAL_MACHINE, RUN_REG_KEY, "DesktopSearchUI");
         }
 
         let uninst_cmd = format!("\"{}\" --uninstall", uninst_path.display());
         set_reg_sz(HKEY_LOCAL_MACHINE, UNINSTALL_REG_KEY, "DisplayName", APP_NAME);
         set_reg_sz(HKEY_LOCAL_MACHINE, UNINSTALL_REG_KEY, "DisplayVersion", APP_VERSION);
-        set_reg_sz(HKEY_LOCAL_MACHINE, UNINSTALL_REG_KEY, "Publisher", "Rust Everything");
+        set_reg_sz(HKEY_LOCAL_MACHINE, UNINSTALL_REG_KEY, "Publisher", APP_NAME);
         set_reg_sz(HKEY_LOCAL_MACHINE, UNINSTALL_REG_KEY, "InstallLocation", &install_dir);
         set_reg_sz(HKEY_LOCAL_MACHINE, UNINSTALL_REG_KEY, "UninstallString", &uninst_cmd);
         set_reg_sz(
@@ -489,7 +489,7 @@ impl WizardState {
                 _ => {
                     set_visible(self.btn_back, false);
                     if self.installing {
-                        set_text(self.lbl_title, "Instalando Rust Everything Search...");
+                        set_text(self.lbl_title, &format!("Instalando {APP_NAME}..."));
                         set_text(self.lbl_subtitle, "Por favor espera unos segundos.");
                         set_text(self.btn_next, "Instalando...");
                         let _ = EnableWindow(self.btn_next, false);
@@ -498,7 +498,7 @@ impl WizardState {
                         set_text(self.lbl_title, "¡Instalación completada!");
                         set_text(
                             self.lbl_subtitle,
-                            "Rust Everything Search quedó instalado y listo para usar.",
+                            &format!("{APP_NAME} quedó instalado y listo para usar."),
                         );
                         set_visible(self.btn_cancel, false);
                         set_text(self.btn_next, "Finalizar");
@@ -585,7 +585,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     if wiz.installed_ok && is_checked(wiz.chk_launch) {
                                         launch_after_close = Some(
                                             PathBuf::from(&wiz.install_dir)
-                                                .join("everything-ui.exe"),
+                                                .join("desktop-search-ui.exe"),
                                         );
                                     }
                                     should_quit = true;
@@ -694,8 +694,8 @@ fn do_uninstall() {
 
     let install_dir = get_reg_sz(HKEY_LOCAL_MACHINE, UNINSTALL_REG_KEY, "InstallLocation")
         .unwrap_or_else(|| DEFAULT_INSTALL_DIR.to_string());
-    let svc_path = PathBuf::from(&install_dir).join("everything-service.exe");
-    let _ = run_hidden("taskkill", &["/F", "/IM", "everything-ui.exe"]);
+    let svc_path = PathBuf::from(&install_dir).join("ntfs-index-service.exe");
+    let _ = run_hidden("taskkill", &["/F", "/IM", "desktop-search-ui.exe"]);
     if svc_path.exists() {
         let _ = run_hidden(&svc_path.to_string_lossy(), &["uninstall", "--purge-config"]);
     }
@@ -703,7 +703,7 @@ fn do_uninstall() {
 
     let _ = fs::remove_file(START_MENU_SHORTCUT);
     let _ = fs::remove_file(desktop_shortcut_path());
-    delete_reg_value(HKEY_LOCAL_MACHINE, RUN_REG_KEY, "RustEverythingUI");
+    delete_reg_value(HKEY_LOCAL_MACHINE, RUN_REG_KEY, "DesktopSearchUI");
     unsafe {
         let w_key = to_wide(UNINSTALL_REG_KEY);
         let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(w_key.as_ptr()));
@@ -733,7 +733,7 @@ fn run_wizard() -> windows::core::Result<()> {
         let _ = InitCommonControlsEx(&icc);
 
         let hinst = GetModuleHandleW(None)?;
-        let cls = w!("RustEverythingSetupWizard");
+        let cls = w!("AppSetupWizard");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
@@ -752,7 +752,7 @@ fn run_wizard() -> windows::core::Result<()> {
         let hwnd = CreateWindowExW(
             Default::default(),
             cls,
-            w!("Instalador — FeatherFind"),
+            w!("Instalador — JustFind"),
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
             x,
             y,
@@ -964,7 +964,7 @@ fn run_wizard() -> windows::core::Result<()> {
 
         let chk_launch = make_ctrl(
             w!("BUTTON"),
-            "Iniciar Rust Everything Search al finalizar",
+            "Iniciar al finalizar",
             WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
             Default::default(),
             24,

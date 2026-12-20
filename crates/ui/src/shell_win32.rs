@@ -1,4 +1,4 @@
-use everything_ui::config::HotkeyConfig;
+use desktop_search_ui::config::HotkeyConfig;
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -31,11 +31,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreatePopupMenu, DestroyMenu, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, GWL_EXSTYLE, GWL_STYLE,
-    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM,
-    WM_MENUCHAR, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx,
+    GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM,
+    WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 thread_local! {
@@ -166,6 +167,7 @@ pub fn show_context_menu(hwnd: HWND, path: &str) -> Result<(), String> {
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenuEx(
             hmenu,
             (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
@@ -174,6 +176,7 @@ pub fn show_context_menu(hwnd: HWND, path: &str) -> Result<(), String> {
             hwnd,
             None,
         );
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
 
         ACTIVE_CM2.with(|c| *c.borrow_mut() = None);
         ACTIVE_CM3.with(|c| *c.borrow_mut() = None);
@@ -350,7 +353,7 @@ pub fn sync_start_with_windows(enabled: bool) {
         {
             return;
         }
-        let val_name = to_wide("RustEverythingUI");
+        let val_name = to_wide("DesktopSearchUI");
         if enabled {
             if let Ok(exe) = std::env::current_exe() {
                 let cmd = format!("\"{}\" --minimized", exe.display());

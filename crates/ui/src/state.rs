@@ -1,18 +1,103 @@
-use everything_core::ipc::{FilterKind, ResultRow, SortColumn, SortOrder};
+use file_index_core::ipc::{FilterKind, ResultRow, SortColumn, SortOrder};
 
 pub const FLOATING_COMPACT_H: f32 = 46.0;
-pub const FLOATING_EXPANDED_H: f32 = 465.0;
+pub const FLOATING_HEADER_H: f32 = 48.0;
+pub const FLOATING_ROW_H: f32 = 48.0;
+pub const FLOATING_LIST_PAD_Y: f32 = 8.0;
+pub const FLOATING_FOOTER_H: f32 = 26.0;
+pub const FLOATING_MIN_ROWS: usize = 1;
+pub const FLOATING_MAX_ROWS: usize = 9;
+pub const FLOATING_EXPANDED_H: f32 = FLOATING_HEADER_H
+    + FLOATING_LIST_PAD_Y * 2.0
+    + (FLOATING_MAX_ROWS as f32) * FLOATING_ROW_H
+    + FLOATING_FOOTER_H;
 pub const FLOATING_W: f32 = 613.0;
 pub const MAIN_W: f32 = 817.0;
 pub const MAIN_H: f32 = 623.0;
 pub const EXPAND_DURATION_MS: f32 = 240.0;
 pub const COLLAPSE_DURATION_MS: f32 = 200.0;
+pub const ENTRANCE_SPRING_DURATION_MS: f32 = 200.0;
+pub const ENTRANCE_CENTER_DURATION_MS: f32 = 190.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FloatingEntranceStyle {
+    /// Default: subtle damped spring pop-up (`92% -> ~102% -> 100%`) with fade.
+    #[default]
+    SpringPop,
+    /// Decoupled alternative: expands horizontally from center (`45% -> 100%`) with expo ease-out.
+    CenterExpand,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloatingEntranceFrame {
+    pub scale: f32,
+    pub width_frac: f32,
+    pub alpha: f32,
+}
+
+impl Default for FloatingEntranceFrame {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            width_frac: 1.0,
+            alpha: 1.0,
+        }
+    }
+}
+
+pub fn eval_floating_entrance(
+    style: FloatingEntranceStyle,
+    progress: f32,
+) -> FloatingEntranceFrame {
+    let t = progress.clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return FloatingEntranceFrame::default();
+    }
+    match style {
+        FloatingEntranceStyle::SpringPop => {
+            // Normalized damped harmonic spring: starts at 0.0, peaks ~1.22 (~101.8% scale), settles at 1.0.
+            let raw = |x: f32| 1.0 - (-4.2 * x).exp() * (7.2 * x).cos();
+            let norm = raw(1.0).max(0.001);
+            let spring = raw(t) / norm;
+            FloatingEntranceFrame {
+                scale: 0.92 + 0.08 * spring,
+                width_frac: 1.0,
+                alpha: (t / 0.55).clamp(0.0, 1.0),
+            }
+        }
+        FloatingEntranceStyle::CenterExpand => {
+            let ease = if t >= 1.0 {
+                1.0
+            } else {
+                1.0 - 2.0_f32.powf(-10.0 * t)
+            };
+            FloatingEntranceFrame {
+                scale: 1.0,
+                width_frac: 0.45 + 0.55 * ease,
+                alpha: (t / 0.45).clamp(0.0, 1.0),
+            }
+        }
+    }
+}
+
+pub fn floating_target_height(row_count: usize) -> f32 {
+    let clamped = row_count.clamp(FLOATING_MIN_ROWS, FLOATING_MAX_ROWS) as f32;
+    FLOATING_HEADER_H + FLOATING_LIST_PAD_Y * 2.0 + clamped * FLOATING_ROW_H + FLOATING_FOOTER_H
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowMode {
     Hidden,
     MainWindow,
     FloatingBar,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowActionFocus {
+    #[default]
+    None,
+    Reveal,
+    Copy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +134,7 @@ pub struct AppState {
     pub anim_overlay_alpha: f32,
     pub selected_row: usize,
     pub has_user_selection: bool,
+    pub action_focus: RowActionFocus,
     pub capturing_hotkey: bool,
     pub scroll_offset: u32,
     pub rows: Vec<ResultRow>,
@@ -62,6 +148,7 @@ pub struct AppState {
     pub status_error: Option<String>,
     pub context_menu_open: bool,
     pub settings_open: bool,
+    pub info_menu_open: bool,
     pub open_menu: Option<usize>,
     pub query_gen: u64,
     pub anim_height: f32,
@@ -69,6 +156,10 @@ pub struct AppState {
     pub anim_target: f32,
     pub anim_elapsed_ms: f32,
     pub anim_duration_ms: f32,
+    pub floating_entrance_style: FloatingEntranceStyle,
+    pub entrance_active: bool,
+    pub entrance_elapsed_ms: f32,
+    pub entrance_duration_ms: f32,
 }
 
 impl Default for AppState {
@@ -96,6 +187,7 @@ impl AppState {
             anim_overlay_alpha: 0.0,
             selected_row: 0,
             has_user_selection: false,
+            action_focus: RowActionFocus::None,
             capturing_hotkey: false,
             scroll_offset: 0,
             rows: Vec::new(),
@@ -109,6 +201,7 @@ impl AppState {
             status_error: None,
             context_menu_open: false,
             settings_open: false,
+            info_menu_open: false,
             open_menu: None,
             query_gen: 0,
             anim_height: FLOATING_COMPACT_H,
@@ -116,7 +209,30 @@ impl AppState {
             anim_target: FLOATING_COMPACT_H,
             anim_elapsed_ms: 0.0,
             anim_duration_ms: EXPAND_DURATION_MS,
+            floating_entrance_style: FloatingEntranceStyle::default(),
+            entrance_active: false,
+            entrance_elapsed_ms: 0.0,
+            entrance_duration_ms: ENTRANCE_SPRING_DURATION_MS,
         }
+    }
+
+    pub fn trigger_floating_entrance(&mut self) {
+        self.entrance_active = true;
+        self.entrance_elapsed_ms = 0.0;
+        self.entrance_duration_ms = match self.floating_entrance_style {
+            FloatingEntranceStyle::SpringPop => ENTRANCE_SPRING_DURATION_MS,
+            FloatingEntranceStyle::CenterExpand => ENTRANCE_CENTER_DURATION_MS,
+        };
+    }
+
+    pub fn floating_entrance_frame(&self) -> FloatingEntranceFrame {
+        if !self.entrance_active || self.entrance_duration_ms <= 0.0 {
+            return FloatingEntranceFrame::default();
+        }
+        eval_floating_entrance(
+            self.floating_entrance_style,
+            self.entrance_elapsed_ms / self.entrance_duration_ms,
+        )
     }
 
     pub fn floating_phase(&self) -> FloatingPhase {
@@ -131,14 +247,32 @@ impl AppState {
         !self.query.is_empty()
     }
 
-    fn start_height_anim(&mut self, target: f32, duration_ms: f32) {
+    fn start_height_anim(&mut self, target: f32, duration_ms: f32) -> bool {
         if (self.anim_target - target).abs() < 0.5 {
-            return;
+            return false;
         }
         self.anim_from = self.anim_height;
         self.anim_target = target;
         self.anim_elapsed_ms = 0.0;
         self.anim_duration_ms = duration_ms;
+        true
+    }
+
+    /// Updates the floating bar target height to fit the current result count (`1..=9` rows).
+    pub fn sync_floating_height(&mut self) -> bool {
+        if self.mode != WindowMode::FloatingBar {
+            return false;
+        }
+        if self.query.is_empty() {
+            return self.start_height_anim(FLOATING_COMPACT_H, COLLAPSE_DURATION_MS);
+        }
+        let target = floating_target_height(self.rows.len());
+        let dur = if target > self.anim_height {
+            EXPAND_DURATION_MS
+        } else {
+            COLLAPSE_DURATION_MS
+        };
+        self.start_height_anim(target, dur)
     }
 
     pub fn tick_animation(&mut self, dt_ms: f32) -> bool {
@@ -168,7 +302,7 @@ impl AppState {
         }
 
         // Smooth dropdown/modal fade-in (~120 ms)
-        let overlay_target = if self.open_menu.is_some() || self.settings_open {
+        let overlay_target = if self.open_menu.is_some() || self.settings_open || self.info_menu_open {
             1.0
         } else {
             0.0
@@ -183,6 +317,16 @@ impl AppState {
             active = true;
         } else {
             self.anim_overlay_alpha = overlay_target;
+        }
+
+        if self.entrance_active {
+            self.entrance_elapsed_ms =
+                (self.entrance_elapsed_ms + dt_ms).min(self.entrance_duration_ms);
+            if self.entrance_elapsed_ms >= self.entrance_duration_ms {
+                self.entrance_active = false;
+            } else {
+                active = true;
+            }
         }
 
         active
@@ -201,6 +345,7 @@ impl AppState {
         self.scroll_offset = 0;
         self.selected_row = 0;
         self.has_user_selection = false;
+        self.action_focus = RowActionFocus::None;
         self.anim_sel_row = 0.0;
         self.query_gen += 1;
         UiAction::QueryChanged
@@ -212,6 +357,7 @@ impl AppState {
         }
         self.open_menu = None;
         self.settings_open = false;
+        self.info_menu_open = false;
         self.capturing_hotkey = false;
         match self.mode {
             WindowMode::FloatingBar if self.focused => {
@@ -229,11 +375,12 @@ impl AppState {
                 let target = if self.query.is_empty() {
                     FLOATING_COMPACT_H
                 } else {
-                    FLOATING_EXPANDED_H
+                    floating_target_height(self.rows.len())
                 };
                 self.anim_height = target;
                 self.anim_from = target;
                 self.anim_target = target;
+                self.trigger_floating_entrance();
                 UiAction::ShowFloatingBar { focus: true }
             }
         }
@@ -253,6 +400,10 @@ impl AppState {
         }
         if self.settings_open {
             self.settings_open = false;
+            return UiAction::None;
+        }
+        if self.info_menu_open {
+            self.info_menu_open = false;
             return UiAction::None;
         }
         if self.open_menu.is_some() {
@@ -299,6 +450,7 @@ impl AppState {
         self.sel_anchor = None;
         self.selected_row = 0;
         self.has_user_selection = false;
+        self.action_focus = RowActionFocus::None;
         self.scroll_offset = 0;
         self.status_error = None;
         self.query_gen += 1;
@@ -318,12 +470,16 @@ impl AppState {
         self.sel_anchor = None;
         self.selected_row = 0;
         self.has_user_selection = false;
+        self.action_focus = RowActionFocus::None;
         self.scroll_offset = 0;
         self.status_error = None;
         self.query_gen += 1;
         if self.mode == WindowMode::FloatingBar {
             if was_empty && !self.query.is_empty() {
-                self.start_height_anim(FLOATING_EXPANDED_H, EXPAND_DURATION_MS);
+                self.start_height_anim(
+                    floating_target_height(self.rows.len()),
+                    EXPAND_DURATION_MS,
+                );
             } else if !was_empty && self.query.is_empty() {
                 self.start_height_anim(FLOATING_COMPACT_H, COLLAPSE_DURATION_MS);
             }
@@ -361,6 +517,30 @@ impl AppState {
         let next = (self.selected_row as isize + delta).clamp(0, max_idx as isize) as usize;
         self.selected_row = next;
         self.has_user_selection = true;
+        self.action_focus = RowActionFocus::None;
+    }
+
+    pub fn step_action_focus(&mut self, dir: isize) -> bool {
+        if self.mode != WindowMode::FloatingBar || !self.has_user_selection || self.rows.is_empty()
+        {
+            return false;
+        }
+        let next = match (self.action_focus, dir.signum()) {
+            (RowActionFocus::None, 1) => RowActionFocus::Reveal,
+            (RowActionFocus::Reveal, 1) => RowActionFocus::Copy,
+            (RowActionFocus::Copy, 1) => RowActionFocus::Copy,
+            (RowActionFocus::Copy, -1) => RowActionFocus::Reveal,
+            (RowActionFocus::Reveal, -1) => RowActionFocus::None,
+            (RowActionFocus::None, -1) => return false,
+            _ => self.action_focus,
+        };
+        if next != self.action_focus {
+            self.action_focus = next;
+            true
+        } else {
+            // Keep focus locked on Copy when pressing Right at rightmost action
+            self.action_focus == RowActionFocus::Copy && dir > 0
+        }
     }
 
     pub fn selected_full_path(&self) -> Option<String> {

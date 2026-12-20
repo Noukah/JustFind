@@ -1,5 +1,5 @@
 use crate::store::MultiVolumeStore;
-use everything_core::ipc::{
+use file_index_core::ipc::{
     decode_frame, encode_frame, ClientRequest, ServiceEvent, MAX_FRAME_BYTES,
 };
 use std::ffi::OsStr;

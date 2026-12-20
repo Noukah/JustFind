@@ -19,8 +19,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Ioctl::{
     CREATE_USN_JOURNAL_DATA, FSCTL_CREATE_USN_JOURNAL, FSCTL_ENUM_USN_DATA,
-    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V0, READ_USN_JOURNAL_DATA_V0,
-    USN_JOURNAL_DATA_V0,
+    FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL,
+    MFT_ENUM_DATA_V0, NTFS_VOLUME_DATA_BUFFER, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
@@ -240,6 +240,25 @@ pub fn query_or_create_journal(
     }
 }
 
+/// Estimates total MFT records using `FSCTL_GET_NTFS_VOLUME_DATA` so scan progress reflects
+/// real NTFS progress instead of a hardcoded 50%.
+pub fn estimate_mft_record_count(vol: &VolumeHandle) -> Option<u64> {
+    let mut data = NTFS_VOLUME_DATA_BUFFER::default();
+    let out_bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            &mut data as *mut _ as *mut u8,
+            std::mem::size_of::<NTFS_VOLUME_DATA_BUFFER>(),
+        )
+    };
+    ioctl_overlapped(vol.handle, FSCTL_GET_NTFS_VOLUME_DATA, None, out_bytes).ok()?;
+    let seg = data.BytesPerFileRecordSegment as u64;
+    let valid = data.MftValidDataLength.max(0) as u64;
+    if seg == 0 || valid == 0 {
+        return None;
+    }
+    Some((valid / seg).max(1))
+}
+
 pub fn scan_mft(
     vol: &VolumeHandle,
     high_usn: i64,
@@ -253,6 +272,7 @@ pub fn scan_mft(
     };
     let mut buf = vec![0u8; 64 * 1024];
     let mut items = Vec::with_capacity(131_072);
+    let mut next_report = 20_000usize;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -280,8 +300,9 @@ pub fn scan_mft(
                         is_dir: rec.is_dir,
                     });
                 }
-                if items.len() % 50_000 < 1_000 {
+                if items.len() >= next_report {
                     on_progress(items.len() as u64);
+                    next_report = items.len() + 20_000;
                 }
             }
             Err(e) => {

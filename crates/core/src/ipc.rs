@@ -3,7 +3,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{Read, Write};
 use thiserror::Error;
 
-pub const PIPE_NAME: &str = r"\\.\pipe\rust_everything_ipc";
+pub const PIPE_NAME: &str = r"\\.\pipe\ntfs_index_ipc";
 pub const MAX_FRAME_BYTES: usize = 1_048_576; // 1 MiB
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,6 +12,12 @@ pub enum FilterKind {
     All,
     FoldersOnly,
     FilesOnly,
+    Images,
+    Documents,
+    Media,
+    Archives,
+    Code,
+    Executables,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

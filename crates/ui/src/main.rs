@@ -1,17 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod color_picker;
 mod icons;
 mod metadata;
 mod pipe_client;
 mod renderer;
 mod shell_win32;
 
-use everything_core::ipc::{ClientRequest, FilterKind, ServiceEvent, SortColumn, SortOrder};
-use everything_ui::config::{AppConfig, HotkeyConfig};
-use everything_ui::i18n::{resolve_strings, Strings};
-use everything_ui::shortcuts::{resolve_shortcut, KeyEvent, LogicalKey, ShortcutCommand};
-use everything_ui::state::{
-    join_row_path, AppState, UiAction, WindowMode, FLOATING_W,
+use file_index_core::ipc::{ClientRequest, FilterKind, ServiceEvent, SortColumn, SortOrder};
+use desktop_search_ui::config::{
+    hex_to_hsv, hsv_to_hex, AppConfig, HotkeyConfig, TableColumn, ThemePreset,
+};
+use desktop_search_ui::i18n::{resolve_strings, Strings};
+use desktop_search_ui::shortcuts::{resolve_shortcut, KeyEvent, LogicalKey, ShortcutCommand};
+use desktop_search_ui::state::{
+    join_row_path, AppState, FloatingEntranceStyle, RowActionFocus, UiAction, WindowMode,
+    FLOATING_MAX_ROWS, FLOATING_W,
 };
 use metadata::{MetadataCache, WM_METADATA_READY};
 use pipe_client::{PipeClient, PipeMsg, WM_PIPE_EVENT};
@@ -55,6 +59,7 @@ const ANIM_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
 const REFRESH_TIMER_ID: usize = 3;
 const META_TIMER_ID: usize = 4;
+const COPY_TOAST_TIMER_ID: usize = 5;
 
 struct UiRuntime {
     hwnd: HWND,
@@ -67,12 +72,17 @@ struct UiRuntime {
     hover: HitTarget,
     dragging_scrollbar: bool,
     dragging_col_div: Option<usize>,
+    drag_col_header: Option<(TableColumn, f32)>,
+    drag_col_reordering: bool,
+    dragging_sv_pad: bool,
+    dragging_hue_bar: bool,
     wheel_accum: i32,
     query_in_flight: bool,
     pending_scroll_query: bool,
     dirty_index_refresh: bool,
     pending_total_entries: Option<u64>,
     last_user_activity: Instant,
+    copy_toast_until: Option<Instant>,
     anim_last_tick: Option<Instant>,
     suppress_focus_loss: bool,
     restore_msg: u32,
@@ -100,9 +110,24 @@ impl UiRuntime {
         self.dpi / 96.0
     }
 
+    fn is_copy_toast_active(&self) -> bool {
+        self.copy_toast_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false)
+    }
+
+    fn trigger_copy_toast(&mut self) {
+        self.copy_toast_until = Some(Instant::now() + Duration::from_millis(1600));
+        unsafe {
+            SetTimer(self.hwnd, COPY_TOAST_TIMER_ID, 1650, None);
+        }
+        self.invalidate();
+    }
+
     fn invalidate(&mut self) {
         if self.state.mode == WindowMode::FloatingBar {
             self.height_dip = self.state.anim_height;
+            let copied_toast = self.is_copy_toast_active();
             self.renderer.paint_floating_layered(
                 self.floating_hwnd,
                 self.floating_x,
@@ -111,6 +136,8 @@ impl UiRuntime {
                 &self.state,
                 &self.config,
                 self.strings,
+                &self.meta,
+                copied_toast,
                 self.hover,
             );
         } else {
@@ -144,7 +171,7 @@ impl UiRuntime {
 
     fn dispatch_query(&mut self) {
         let limit = match self.state.mode {
-            WindowMode::FloatingBar => 16,
+            WindowMode::FloatingBar => FLOATING_MAX_ROWS as u32,
             _ => 64,
         };
         let omit_patterns = if self.config.omit_noisy_paths {
@@ -187,7 +214,7 @@ impl UiRuntime {
     }
 
     fn request_visible_metadata(&self) {
-        if self.state.mode != WindowMode::MainWindow || self.state.rows.is_empty() {
+        if self.state.mode == WindowMode::Hidden || self.state.rows.is_empty() {
             return;
         }
         let paths: Vec<String> = self.state.rows.iter().map(join_row_path).collect();
@@ -195,7 +222,7 @@ impl UiRuntime {
     }
 
     fn schedule_visible_metadata(&self) {
-        if self.state.mode != WindowMode::MainWindow || self.state.rows.is_empty() {
+        if self.state.mode == WindowMode::Hidden || self.state.rows.is_empty() {
             return;
         }
         if self.dragging_scrollbar || self.last_user_activity.elapsed() < Duration::from_millis(90)
@@ -373,6 +400,7 @@ impl UiRuntime {
                 if focus {
                     self.reset_caret_blink();
                 }
+                self.start_anim_timer();
                 self.dispatch_query();
                 self.invalidate();
             }
@@ -464,6 +492,9 @@ impl UiRuntime {
                             if self.state.selected_row >= self.state.rows.len() {
                                 self.state.selected_row = 0;
                             }
+                            if self.state.sync_floating_height() {
+                                self.start_anim_timer();
+                            }
                             self.query_in_flight = false;
                             if self.pending_scroll_query {
                                 self.dispatch_query();
@@ -509,10 +540,24 @@ impl UiRuntime {
                         self.apply_action(act);
                     }
                     (1, 1) => self.toggle_maximize(),
+                    (1, 2) => {
+                        self.config.show_col_size = !self.config.show_col_size;
+                        let _ = self.config.save_to(&self.config_path);
+                    }
+                    (1, 3) => {
+                        self.config.show_col_type = !self.config.show_col_type;
+                        let _ = self.config.save_to(&self.config_path);
+                    }
                     (2, 0) => self.set_filter(FilterKind::All),
                     (2, 1) => self.set_filter(FilterKind::FoldersOnly),
                     (2, 2) => self.set_filter(FilterKind::FilesOnly),
-                    (2, 3) => {
+                    (2, 3) => self.set_filter(FilterKind::Images),
+                    (2, 4) => self.set_filter(FilterKind::Documents),
+                    (2, 5) => self.set_filter(FilterKind::Media),
+                    (2, 6) => self.set_filter(FilterKind::Archives),
+                    (2, 7) => self.set_filter(FilterKind::Code),
+                    (2, 8) => self.set_filter(FilterKind::Executables),
+                    (2, 9) => {
                         self.config.omit_noisy_paths = !self.config.omit_noisy_paths;
                         let _ = self.config.save_to(&self.config_path);
                         self.state.query_gen += 1;
@@ -533,6 +578,7 @@ impl UiRuntime {
             }
             HitTarget::BtnMore => {
                 self.state.open_menu = None;
+                self.state.info_menu_open = false;
                 self.state.settings_open = !self.state.settings_open;
                 if self.state.settings_open {
                     self.state.anim_overlay_alpha = 0.0;
@@ -545,12 +591,11 @@ impl UiRuntime {
                 self.apply_action(act);
             }
             HitTarget::ColHeader(col) => {
-                let act = self.state.toggle_sort(col);
-                if col == SortColumn::Modified {
-                    self.sort_visible_by_modified_if_needed();
-                    self.invalidate();
-                } else {
-                    self.apply_action(act);
+                self.drag_col_header = Some((col, dip_x));
+                self.drag_col_reordering = false;
+                self.renderer.drag_col_drop_slot = None;
+                unsafe {
+                    SetCapture(self.hwnd);
                 }
             }
             HitTarget::ColDivider(div_idx) => {
@@ -561,8 +606,13 @@ impl UiRuntime {
             }
             HitTarget::ScrollbarTrack | HitTarget::ScrollbarThumb => {
                 self.dragging_scrollbar = true;
+                let cap_hwnd = if self.state.mode == WindowMode::FloatingBar {
+                    self.floating_hwnd
+                } else {
+                    self.hwnd
+                };
                 unsafe {
-                    SetCapture(self.hwnd);
+                    SetCapture(cap_hwnd);
                 }
                 self.scroll_to_dip_y(dip_y);
             }
@@ -570,8 +620,62 @@ impl UiRuntime {
             HitTarget::OverlayBackdrop => {
                 self.state.open_menu = None;
                 self.state.settings_open = false;
+                self.state.info_menu_open = false;
                 self.set_capturing_hotkey(false);
                 self.invalidate();
+            }
+            HitTarget::InfoBarName => {
+                if let Some(path) = self.state.selected_full_path() {
+                    shell_win32::set_clipboard_text(self.hwnd, &path);
+                    self.trigger_copy_toast();
+                }
+            }
+            HitTarget::InfoBarLocation => {
+                if let Some(path) = self.state.selected_full_path() {
+                    shell_win32::reveal_in_folder(self.hwnd, &path);
+                }
+            }
+            HitTarget::InfoTagToggle(idx) => {
+                match idx {
+                    0 => self.config.info_tags.file_type = !self.config.info_tags.file_type,
+                    1 => self.config.info_tags.size = !self.config.info_tags.size,
+                    2 => self.config.info_tags.location = !self.config.info_tags.location,
+                    3 => self.config.info_tags.modified = !self.config.info_tags.modified,
+                    4 => self.config.info_tags.created = !self.config.info_tags.created,
+                    5 => self.config.info_tags.attrs = !self.config.info_tags.attrs,
+                    6 => self.config.info_tags.drive = !self.config.info_tags.drive,
+                    _ => {}
+                }
+                let _ = self.config.save_to(&self.config_path);
+                self.invalidate();
+            }
+            HitTarget::RowActionReveal(idx) => {
+                self.state.selected_row = idx;
+                self.state.has_user_selection = true;
+                let h = if self.state.mode == WindowMode::FloatingBar {
+                    self.floating_hwnd
+                } else {
+                    self.hwnd
+                };
+                if let Some(row) = self.state.rows.get(idx) {
+                    let path = join_row_path(row);
+                    shell_win32::reveal_in_folder(h, &path);
+                }
+                self.invalidate();
+            }
+            HitTarget::RowActionCopy(idx) => {
+                self.state.selected_row = idx;
+                self.state.has_user_selection = true;
+                let h = if self.state.mode == WindowMode::FloatingBar {
+                    self.floating_hwnd
+                } else {
+                    self.hwnd
+                };
+                if let Some(row) = self.state.rows.get(idx) {
+                    let path = join_row_path(row);
+                    shell_win32::set_clipboard_text(h, &path);
+                    self.trigger_copy_toast();
+                }
             }
             HitTarget::ResultRow(idx) => {
                 self.state.open_menu = None;
@@ -595,8 +699,61 @@ impl UiRuntime {
                 shell_win32::set_window_chrome(
                     self.hwnd,
                     self.state.mode == WindowMode::MainWindow,
-                    preset.is_dark(),
+                    self.config.is_dark(),
                 );
+                let _ = self.config.save_to(&self.config_path);
+                self.invalidate();
+            }
+            HitTarget::SettingsColorTarget(tgt) => {
+                self.renderer.active_color_target = tgt;
+                self.invalidate();
+            }
+            HitTarget::SettingsColorSvPad => {
+                self.dragging_sv_pad = true;
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.apply_sv_pick(dip_x, dip_y);
+            }
+            HitTarget::SettingsColorHueBar => {
+                self.dragging_hue_bar = true;
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.apply_hue_pick(dip_x);
+            }
+            HitTarget::SettingsColorReset => {
+                let reset_preset = if self.config.is_dark() {
+                    ThemePreset::DarkUnified
+                } else {
+                    ThemePreset::LightUnified
+                };
+                self.config.apply_preset(reset_preset);
+                shell_win32::set_window_chrome(
+                    self.hwnd,
+                    self.state.mode == WindowMode::MainWindow,
+                    self.config.is_dark(),
+                );
+                let _ = self.config.save_to(&self.config_path);
+                self.invalidate();
+            }
+            HitTarget::SettingsToggleRelativeDates => {
+                self.config.relative_dates = !self.config.relative_dates;
+                let _ = self.config.save_to(&self.config_path);
+                self.invalidate();
+            }
+            HitTarget::SettingsToggleDimWeak => {
+                self.config.dim_weak_results = !self.config.dim_weak_results;
+                let _ = self.config.save_to(&self.config_path);
+                self.invalidate();
+            }
+            HitTarget::SettingsEntrance(is_center) => {
+                self.config.floating_center_expand = is_center;
+                self.state.floating_entrance_style = if is_center {
+                    FloatingEntranceStyle::CenterExpand
+                } else {
+                    FloatingEntranceStyle::SpringPop
+                };
                 let _ = self.config.save_to(&self.config_path);
                 self.invalidate();
             }
@@ -633,6 +790,77 @@ impl UiRuntime {
                     self.invalidate();
                 }
             }
+        }
+    }
+
+    fn apply_sv_pick(&mut self, dip_x: f32, dip_y: f32) {
+        let r = self.renderer.sv_rect;
+        if r.w <= 1.0 || r.h <= 1.0 {
+            return;
+        }
+        let s = ((dip_x - r.x) / r.w).clamp(0.0, 1.0);
+        let v = 1.0 - ((dip_y - r.y) / r.h).clamp(0.0, 1.0);
+        let tgt = self.renderer.active_color_target;
+        let (h, _, _) = hex_to_hsv(self.config.get_custom_color(tgt));
+        self.config.set_custom_color(tgt, hsv_to_hex(h, s, v));
+        shell_win32::set_window_chrome(
+            self.hwnd,
+            self.state.mode == WindowMode::MainWindow,
+            self.config.is_dark(),
+        );
+        self.invalidate();
+    }
+
+    fn apply_hue_pick(&mut self, dip_x: f32) {
+        let r = self.renderer.hue_rect;
+        if r.w <= 1.0 {
+            return;
+        }
+        let h = ((dip_x - r.x) / r.w).clamp(0.0, 1.0) * 359.5;
+        let tgt = self.renderer.active_color_target;
+        let (_, s, v) = hex_to_hsv(self.config.get_custom_color(tgt));
+        self.config.set_custom_color(tgt, hsv_to_hex(h, s.max(0.01), v.max(0.01)));
+        shell_win32::set_window_chrome(
+            self.hwnd,
+            self.state.mode == WindowMode::MainWindow,
+            self.config.is_dark(),
+        );
+        self.invalidate();
+    }
+
+    fn resize_col_divider(&mut self, div_idx: usize, dip_x: f32) {
+        if div_idx + 1 >= self.renderer.col_layout.len() {
+            return;
+        }
+        let (left_col, left_x, left_w) = self.renderer.col_layout[div_idx];
+        let (right_col, _, right_w) = self.renderer.col_layout[div_idx + 1];
+        let pair_w = left_w + right_w;
+        let min_l = left_col.min_width();
+        let min_r = right_col.min_width();
+        if pair_w <= min_l + min_r {
+            return;
+        }
+        let new_left_w = (dip_x - left_x).clamp(min_l, pair_w - min_r);
+        let pair_weight =
+            (self.config.col_widths.get(left_col) + self.config.col_widths.get(right_col)) as f32;
+        let new_l_wt = ((pair_weight * (new_left_w / pair_w)).round() as u32).max(30);
+        let new_r_wt = ((pair_weight - new_l_wt as f32).round() as u32).max(30);
+        self.config.col_widths.set(left_col, new_l_wt);
+        self.config.col_widths.set(right_col, new_r_wt);
+        self.invalidate();
+    }
+
+    fn update_col_reorder(&mut self, dip_x: f32) {
+        let mut slot = self.renderer.col_layout.len();
+        for (idx, &(_, cx, cw)) in self.renderer.col_layout.iter().enumerate() {
+            if dip_x < cx + cw * 0.5 {
+                slot = idx;
+                break;
+            }
+        }
+        if self.renderer.drag_col_drop_slot != Some(slot) {
+            self.renderer.drag_col_drop_slot = Some(slot);
+            self.invalidate();
         }
     }
 
@@ -714,14 +942,22 @@ impl UiRuntime {
                 self.apply_action(act);
             }
             C::MoveCursorLeft { select } => {
-                self.state.move_cursor_left(select);
-                self.reset_caret_blink();
-                self.invalidate();
+                if !select && self.state.step_action_focus(-1) {
+                    self.invalidate();
+                } else {
+                    self.state.move_cursor_left(select);
+                    self.reset_caret_blink();
+                    self.invalidate();
+                }
             }
             C::MoveCursorRight { select } => {
-                self.state.move_cursor_right(select);
-                self.reset_caret_blink();
-                self.invalidate();
+                if !select && self.state.step_action_focus(1) {
+                    self.invalidate();
+                } else {
+                    self.state.move_cursor_right(select);
+                    self.reset_caret_blink();
+                    self.invalidate();
+                }
             }
             C::MoveCursorHome { select } => {
                 self.state.move_cursor_home(select);
@@ -737,7 +973,7 @@ impl UiRuntime {
                 let vis = self.renderer.visible_rows.max(1);
                 let max_off = self.renderer.scrollbar.max_offset.min(u32::MAX as u64) as u32;
                 if delta > 0
-                    && self.state.mode == WindowMode::MainWindow
+                    && matches!(self.state.mode, WindowMode::MainWindow | WindowMode::FloatingBar)
                     && self.state.selected_row + 1 >= vis.min(self.state.rows.len())
                     && self.state.scroll_offset < max_off
                 {
@@ -745,7 +981,7 @@ impl UiRuntime {
                     self.state.has_user_selection = true;
                     self.request_scroll_query();
                 } else if delta < 0
-                    && self.state.mode == WindowMode::MainWindow
+                    && matches!(self.state.mode, WindowMode::MainWindow | WindowMode::FloatingBar)
                     && self.state.selected_row == 0
                     && self.state.scroll_offset > 0
                 {
@@ -807,6 +1043,25 @@ impl UiRuntime {
                 }
             }
             C::OpenSelected => {
+                if self.state.mode == WindowMode::FloatingBar {
+                    match self.state.action_focus {
+                        RowActionFocus::Reveal => {
+                            if let Some(path) = self.state.selected_full_path() {
+                                shell_win32::reveal_in_folder(hwnd, &path);
+                            }
+                            self.invalidate();
+                            return None;
+                        }
+                        RowActionFocus::Copy => {
+                            if let Some(path) = self.state.selected_full_path() {
+                                shell_win32::set_clipboard_text(hwnd, &path);
+                                self.trigger_copy_toast();
+                            }
+                            return None;
+                        }
+                        RowActionFocus::None => {}
+                    }
+                }
                 self.launch_selected();
             }
             C::RevealInFolder => {
@@ -817,6 +1072,9 @@ impl UiRuntime {
             C::CopySelectedPath => {
                 if let Some(path) = self.state.selected_full_path() {
                     shell_win32::set_clipboard_text(hwnd, &path);
+                    if self.state.mode == WindowMode::FloatingBar {
+                        self.trigger_copy_toast();
+                    }
                 }
             }
             C::OpenContextMenu => {
@@ -932,6 +1190,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
                         if hwnd == rt.hwnd {
+                            let toast = rt.is_copy_toast_active();
                             rt.renderer.paint(
                                 &rt.state,
                                 &rt.config,
@@ -940,6 +1199,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 rt.width_dip,
                                 rt.height_dip,
                                 rt.hover,
+                                toast,
                             );
                         }
                     }
@@ -1053,6 +1313,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     }
                                 }
                             }
+                        } else if timer_id == COPY_TOAST_TIMER_ID {
+                            let _ = KillTimer(hwnd, COPY_TOAST_TIMER_ID);
+                            rt.copy_toast_until = None;
+                            rt.invalidate();
                         } else if timer_id == ANIM_TIMER_ID {
                             let now = Instant::now();
                             let dt_ms = rt
@@ -1283,19 +1547,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let dip_y = hiword_i16(lparam) / s;
                         if rt.dragging_scrollbar {
                             rt.scroll_to_dip_y(dip_y);
+                        } else if rt.dragging_sv_pad {
+                            rt.apply_sv_pick(dip_x, dip_y);
+                        } else if rt.dragging_hue_bar {
+                            rt.apply_hue_pick(dip_x);
                         } else if let Some(div_idx) = rt.dragging_col_div {
-                            let tw = rt.renderer.table_w.max(300.0);
-                            let rel = ((dip_x - rt.renderer.table_x) / tw).clamp(0.15, 0.85);
-                            if div_idx == 0 {
-                                let max_name = (1.0 - rt.state.col_loc_ratio - 0.15).max(0.18);
-                                rt.state.col_name_ratio = rel.clamp(0.15, max_name);
-                            } else {
-                                let new_loc = (rel - rt.state.col_name_ratio).clamp(0.15, 0.70);
-                                if rt.state.col_name_ratio + new_loc <= 0.85 {
-                                    rt.state.col_loc_ratio = new_loc;
-                                }
+                            rt.resize_col_divider(div_idx, dip_x);
+                        } else if let Some((_, start_x)) = rt.drag_col_header {
+                            if !rt.drag_col_reordering && (dip_x - start_x).abs() >= 8.0 {
+                                rt.drag_col_reordering = true;
                             }
-                            rt.invalidate();
+                            if rt.drag_col_reordering {
+                                rt.update_col_reorder(dip_x);
+                            }
                         } else {
                             let hit = rt.renderer.hit_test(dip_x, dip_y);
                             if matches!(hit, HitTarget::ColDivider(_)) {
@@ -1327,10 +1591,52 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             RUNTIME.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
-                        if rt.dragging_scrollbar || rt.dragging_col_div.is_some() {
+                        if rt.dragging_scrollbar
+                            || rt.dragging_col_div.is_some()
+                            || rt.drag_col_header.is_some()
+                            || rt.dragging_sv_pad
+                            || rt.dragging_hue_bar
+                        {
+                            let save_cfg = rt.dragging_sv_pad
+                                || rt.dragging_hue_bar
+                                || rt.dragging_col_div.is_some();
+                            let col_drag = rt.drag_col_header.take();
+                            let was_reorder = rt.drag_col_reordering;
+                            let drop_slot = rt.renderer.drag_col_drop_slot.take();
+
                             rt.dragging_scrollbar = false;
                             rt.dragging_col_div = None;
+                            rt.drag_col_reordering = false;
+                            rt.dragging_sv_pad = false;
+                            rt.dragging_hue_bar = false;
                             let _ = ReleaseCapture();
+
+                            if let Some((col, _)) = col_drag {
+                                if was_reorder {
+                                    if let Some(slot) = drop_slot {
+                                        rt.config.move_column(col, slot);
+                                        let _ = rt.config.save_to(&rt.config_path);
+                                    }
+                                } else {
+                                    let sort_col = match col {
+                                        TableColumn::Name => Some(SortColumn::Name),
+                                        TableColumn::Location => Some(SortColumn::Location),
+                                        TableColumn::Modified => Some(SortColumn::Modified),
+                                        TableColumn::Type | TableColumn::Size => None,
+                                    };
+                                    if let Some(sc) = sort_col {
+                                        let act = rt.state.toggle_sort(sc);
+                                        if sc == SortColumn::Modified {
+                                            rt.sort_visible_by_modified_if_needed();
+                                        } else {
+                                            rt.apply_action(act);
+                                        }
+                                    }
+                                }
+                                rt.invalidate();
+                            } else if save_cfg {
+                                let _ = rt.config.save_to(&rt.config_path);
+                            }
                         }
                     }
                 }
@@ -1364,9 +1670,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             return;
                         }
                         let s = rt.scale();
-                        if let HitTarget::ResultRow(idx) =
-                            rt.renderer.hit_test(loword_i16(lparam) / s, hiword_i16(lparam) / s)
-                        {
+                        let hit = rt.renderer.hit_test(loword_i16(lparam) / s, hiword_i16(lparam) / s);
+                        if matches!(
+                            hit,
+                            HitTarget::InfoBarArea | HitTarget::InfoBarName | HitTarget::InfoBarLocation
+                        ) {
+                            rt.state.info_menu_open = !rt.state.info_menu_open;
+                            rt.state.anim_overlay_alpha = 0.0;
+                            rt.start_anim_timer();
+                            rt.invalidate();
+                            return;
+                        }
+                        let row_idx = match hit {
+                            HitTarget::ResultRow(idx)
+                            | HitTarget::RowActionReveal(idx)
+                            | HitTarget::RowActionCopy(idx) => Some(idx),
+                            _ => None,
+                        };
+                        if let Some(idx) = row_idx {
                             rt.state.selected_row = idx;
                             rt.state.has_user_selection = true;
                             rt.state.context_menu_open = true;
@@ -1449,8 +1770,8 @@ fn main() -> windows::core::Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
-        let restore_msg = RegisterWindowMessageW(w!("RustEverythingUI_RestoreMain"));
-        let _mutex = CreateMutexW(None, false, w!("Local\\RustEverythingUI_SingleInstance"))?;
+        let restore_msg = RegisterWindowMessageW(w!("DesktopSearchUI_RestoreMain"));
+        let _mutex = CreateMutexW(None, false, w!("Local\\DesktopSearchUI_SingleInstance"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = PostMessageW(HWND_BROADCAST, restore_msg, WPARAM(0), LPARAM(0));
             return Ok(());
@@ -1462,7 +1783,7 @@ fn main() -> windows::core::Result<()> {
         let strings = resolve_strings(config.language);
 
         let hinstance = GetModuleHandleW(None)?;
-        let class_name = w!("RustEverythingMainClass");
+        let class_name = w!("DesktopSearchMainClass");
         let wc = WNDCLASSW {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
@@ -1477,7 +1798,7 @@ fn main() -> windows::core::Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,
             class_name,
-            w!("FeatherFind"),
+            w!("JustFind"),
             WS_OVERLAPPEDWINDOW,
             100,
             100,
@@ -1494,7 +1815,7 @@ fn main() -> windows::core::Result<()> {
         let floating_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class_name,
-            w!("FeatherFind Quick Search"),
+            w!("JustFind Quick Search"),
             WS_POPUP,
             0,
             0,
@@ -1525,7 +1846,7 @@ fn main() -> windows::core::Result<()> {
         let tray = icons::load_tray_icon().ok().and_then(|ic| {
             TrayIconBuilder::new()
                 .with_menu(Box::new(tray_menu))
-                .with_tooltip("FeatherFind")
+                .with_tooltip("JustFind")
                 .with_icon(ic)
                 .build()
                 .ok()
@@ -1560,6 +1881,11 @@ fn main() -> windows::core::Result<()> {
             WindowMode::MainWindow
         };
         let mut state = AppState::new(initial_mode);
+        state.floating_entrance_style = if config.floating_center_expand {
+            FloatingEntranceStyle::CenterExpand
+        } else {
+            FloatingEntranceStyle::SpringPop
+        };
         state.status_error = hk_error;
 
         let mut rt = UiRuntime {
@@ -1573,12 +1899,17 @@ fn main() -> windows::core::Result<()> {
             hover: HitTarget::None,
             dragging_scrollbar: false,
             dragging_col_div: None,
+            drag_col_header: None,
+            drag_col_reordering: false,
+            dragging_sv_pad: false,
+            dragging_hue_bar: false,
             wheel_accum: 0,
             query_in_flight: false,
             pending_scroll_query: false,
             dirty_index_refresh: false,
             pending_total_entries: None,
             last_user_activity: Instant::now(),
+            copy_toast_until: None,
             anim_last_tick: None,
             suppress_focus_loss: false,
             restore_msg,

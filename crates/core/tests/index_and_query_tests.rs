@@ -1,13 +1,13 @@
-use everything_core::format::{
+use file_index_core::format::{
     read_mft_map, write_index, write_mft_map, Entry, FormatError, IndexBuildInput, MftMap,
     MftMapData, MmapIndex, SparseMftEntry, DENSE_EMPTY_SENTINEL, ENTRY_FLAG_DIR, MAX_PATH_DEPTH,
     ROOT_PARENT_IDX,
 };
-use everything_core::ipc::{
+use file_index_core::ipc::{
     read_frame, write_frame, ClientRequest, FilterKind, IpcError, ResultRow, ServiceEvent,
     SortColumn, SortOrder, MAX_FRAME_BYTES,
 };
-use everything_core::query::{scan_mmap_index, Query};
+use file_index_core::query::{scan_mmap_index, Query};
 use std::io::Cursor;
 use std::sync::atomic::AtomicU64;
 use tempfile::tempdir;
@@ -310,4 +310,57 @@ fn ipc_frame_roundtrip_and_limit() {
     let huge_len = ((MAX_FRAME_BYTES + 1) as u32).to_le_bytes();
     let err = read_frame::<_, ClientRequest>(&mut Cursor::new(huge_len));
     assert!(matches!(err, Err(IpcError::FrameTooLarge(_))));
+}
+
+#[test]
+fn relevance_ranking_orders_prefix_and_user_folders_first() {
+    use file_index_core::relevance::classify_match_relevance;
+
+    let chat_img =
+        classify_match_relevance("ChatGPT Image 2026.png", r"C:\Users\Blue\Pictures", false, "chat");
+    let chat_exe =
+        classify_match_relevance("ChatGPT.exe", r"C:\Program Files\ChatGPT", false, "chat");
+    let xbox_host = classify_match_relevance(
+        "Xbox Party Chat Host.exe",
+        r"C:\Program Files\Xbox",
+        false,
+        "chat",
+    );
+    let chat_js_nm = classify_match_relevance(
+        "chat.js",
+        r"C:\Users\Blue\project\node_modules\pkg",
+        false,
+        "chat",
+    );
+    let chat_dir =
+        classify_match_relevance("ChatGPT", r"C:\Users\Blue\Documents", true, "chat");
+    let chat_dll =
+        classify_match_relevance("ChatGPT_core.dll", r"C:\Program Files\ChatGPT", false, "chat");
+
+    assert!(chat_img.is_strong_top_hit());
+    assert!(!chat_img.is_weak());
+    assert!(!chat_dir.is_strong_top_hit());
+    assert!(chat_js_nm.is_weak());
+    assert!(chat_dll.is_weak());
+
+    // Exact additive score order: personal image > exe > word-boundary > chat.js in node_modules > folder at bottom
+    assert!(chat_img.score > chat_exe.score);
+    assert!(chat_exe.score > xbox_host.score);
+    assert!(xbox_host.score > chat_js_nm.score);
+    assert!(chat_js_nm.score > chat_dir.score);
+    assert!(chat_img.score > chat_dll.score);
+}
+
+#[test]
+fn extended_filter_categories_match_expected_extensions() {
+    assert!(Query::parse("", FilterKind::Images).matches("foto.png", false));
+    assert!(!Query::parse("", FilterKind::Images).matches("foto.png", true));
+    assert!(!Query::parse("", FilterKind::Images).matches("nota.pdf", false));
+    assert!(Query::parse("", FilterKind::Documents).matches("nota.pdf", false));
+    assert!(Query::parse("", FilterKind::Media).matches("video.mp4", false));
+    assert!(Query::parse("", FilterKind::Archives).matches("backup.7z", false));
+    assert!(Query::parse("", FilterKind::Code).matches("main.rs", false));
+    assert!(Query::parse("", FilterKind::Executables).matches("setup.exe", false));
+    assert!(Query::parse("", FilterKind::FoldersOnly).matches("Proyectos", true));
+    assert!(!Query::parse("", FilterKind::FoldersOnly).matches("main.rs", false));
 }

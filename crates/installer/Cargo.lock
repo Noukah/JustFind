@@ -21,13 +21,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust-everything-setup"
-version = "0.1.0"
-dependencies = [
- "windows",
-]
-
-[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -52,6 +45,13 @@ checksum = "dd04d41d93c4992d421894c18c8b43496aa748dd4c081bac0dc93eb0489272b6"
 dependencies = [
  "windows-core",
  "windows-targets",
+]
+
+[[package]]
+name = "windows-app-installer"
+version = "0.1.0"
+dependencies = [
+ "windows",
 ]
 
 [[package]]

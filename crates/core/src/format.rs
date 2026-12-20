@@ -226,7 +226,7 @@ impl MmapIndex {
         if (len as usize) < std::mem::size_of::<IndexHeader>() {
             return Err(FormatError::Truncated);
         }
-        // Safety: index files are owned exclusively by everything-service and
+        // Safety: index files are owned exclusively by ntfs-index-service and
         // replaced atomically only after closing the previous mapping.
         let mmap = unsafe { Mmap::map(&file)? };
         if mmap.len() < std::mem::size_of::<IndexHeader>() {

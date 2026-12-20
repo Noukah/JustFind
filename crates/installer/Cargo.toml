@@ -1,10 +1,10 @@
 [package]
-name = "rust-everything-setup"
+name = "windows-app-installer"
 version = "0.1.0"
 edition = "2021"
 
 [[bin]]
-name = "RustEverything-Setup"
+name = "FileSearch-Setup"
 path = "src/main.rs"
 
 [dependencies]

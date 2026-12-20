@@ -1,5 +1,5 @@
 [package]
-name = "everything-core"
+name = "file-index-core"
 edition.workspace = true
 version.workspace = true
 

@@ -1,8 +1,13 @@
-use everything_core::ipc::{ResultRow, SortColumn, SortOrder};
-use everything_ui::config::{parse_hex_rgba, AppConfig, LanguagePref, ThemePreset};
-use everything_ui::i18n::{resolve_locale_tag, EN, ES};
-use everything_ui::state::{
-    AppState, FloatingPhase, UiAction, WindowMode, FLOATING_COMPACT_H, FLOATING_EXPANDED_H,
+use file_index_core::ipc::{ResultRow, SortColumn, SortOrder};
+use desktop_search_ui::config::{parse_hex_rgba, AppConfig, LanguagePref, ThemePreset};
+use desktop_search_ui::i18n::{resolve_locale_tag, EN, ES};
+use desktop_search_ui::format_helpers::{
+    file_type_badge, find_query_match_ranges, format_relative_time, short_parent_path,
+};
+use desktop_search_ui::state::{
+    eval_floating_entrance, floating_target_height, AppState, FloatingEntranceStyle, FloatingPhase,
+    RowActionFocus, UiAction, WindowMode, FLOATING_COMPACT_H, FLOATING_EXPANDED_H,
+    FLOATING_MAX_ROWS, FLOATING_MIN_ROWS,
 };
 use tempfile::tempdir;
 
@@ -23,12 +28,12 @@ fn floating_bar_focus_escape_clear_and_launch_transitions() {
     assert_eq!(st.on_focus_lost(), UiAction::HideWindow);
     assert_eq!(st.mode, WindowMode::Hidden);
 
-    // Reopen and type text -> Expanded + X visible
+    // Reopen and type text -> Expanded (min 1 row height when no results yet) + X visible
     st.on_global_hotkey();
     assert_eq!(st.on_text_changed("rust".into()), UiAction::QueryChanged);
     assert_eq!(st.floating_phase(), FloatingPhase::Expanded);
     assert!(st.show_clear_button());
-    assert_eq!(st.anim_target, FLOATING_EXPANDED_H);
+    assert_eq!(st.anim_target, floating_target_height(FLOATING_MIN_ROWS));
 
     // Non-empty + focus lost -> stays visible (yielding focus/Z-order)
     assert_eq!(st.on_focus_lost(), UiAction::None);
@@ -112,13 +117,25 @@ fn config_roundtrip_and_corrupt_fallback() {
 
     let loaded = AppConfig::load_from(&cfg_path);
     assert_eq!(loaded, cfg);
-    assert_eq!(loaded.theme_tokens.bg_window, "#F5F5F7");
+    assert_eq!(loaded.theme_tokens.bg_window, "#FFFFFF");
+    assert_eq!(loaded.theme_tokens.accent, "#2563EB");
 
-    // Corrupt TOML falls back safely to defaults (new Figma DarkUnified #212121)
+    // Corrupt TOML falls back safely to industry-standard dark defaults (#18181B / #F4F4F5 / #3B82F6)
     std::fs::write(&cfg_path, "not valid toml = [[[").unwrap();
     let fallback = AppConfig::load_from(&cfg_path);
     assert_eq!(fallback, AppConfig::default());
-    assert_eq!(fallback.theme_tokens.bg_window, "#212121");
+    assert_eq!(fallback.theme_tokens.bg_window, "#18181B");
+    assert_eq!(fallback.theme_tokens.text_primary, "#F4F4F5");
+    assert_eq!(fallback.theme_tokens.accent, "#3B82F6");
+
+    // Custom HSV color roundtrip and live token derivation
+    use desktop_search_ui::config::{hex_to_hsv, hsv_to_hex, ColorTokenTarget};
+    let (h, s, v) = hex_to_hsv("#3B82F6");
+    assert_eq!(hsv_to_hex(h, s, v), "#3B82F6");
+    let mut custom_cfg = AppConfig::default();
+    custom_cfg.set_custom_color(ColorTokenTarget::Accent, "#10B981".into());
+    assert_eq!(custom_cfg.theme_preset, ThemePreset::Custom);
+    assert_eq!(custom_cfg.theme_tokens.accent, "#10B981");
 
     // Column sort toggle
     let mut st = AppState::new(WindowMode::MainWindow);
@@ -128,10 +145,10 @@ fn config_roundtrip_and_corrupt_fallback() {
     st.toggle_sort(SortColumn::Name);
     assert_eq!(st.sort_order, SortOrder::Desc);
 
-    let (r, g, b, a) = parse_hex_rgba("#212121");
-    assert!((r - 0x21 as f32 / 255.0).abs() < 0.01);
-    assert!((g - 0x21 as f32 / 255.0).abs() < 0.01);
-    assert!((b - 0x21 as f32 / 255.0).abs() < 0.01);
+    let (r, g, b, a) = parse_hex_rgba("#18181B");
+    assert!((r - 0x18 as f32 / 255.0).abs() < 0.01);
+    assert!((g - 0x18 as f32 / 255.0).abs() < 0.01);
+    assert!((b - 0x1B as f32 / 255.0).abs() < 0.01);
     assert_eq!(a, 1.0);
 }
 
@@ -146,7 +163,7 @@ fn i18n_bcp47_detection() {
 
 #[test]
 fn unified_shortcuts_table_and_text_editing() {
-    use everything_ui::shortcuts::{resolve_shortcut, KeyEvent, LogicalKey as K, ShortcutCommand as C};
+    use desktop_search_ui::shortcuts::{resolve_shortcut, KeyEvent, LogicalKey as K, ShortcutCommand as C};
 
     let primary = |key| KeyEvent { key, primary: true, word_mod: true, shift: false };
     assert_eq!(resolve_shortcut(primary(K::Char('S'))), Some(C::SelectAll));
@@ -200,4 +217,168 @@ fn unified_shortcuts_table_and_text_editing() {
     let (cut, _) = st.cut_selected_text();
     assert_eq!(cut.as_deref(), Some("nu"));
     assert_eq!(st.query, "evo ");
+}
+
+#[test]
+fn floating_bar_dynamic_height_and_format_helpers() {
+    // Variable height clamped between 1 and 9 rows
+    assert_eq!(floating_target_height(0), floating_target_height(FLOATING_MIN_ROWS));
+    assert!(floating_target_height(4) > floating_target_height(1));
+    assert!(floating_target_height(4) < floating_target_height(FLOATING_MAX_ROWS));
+    assert_eq!(floating_target_height(FLOATING_MAX_ROWS), FLOATING_EXPANDED_H);
+    assert_eq!(floating_target_height(25), FLOATING_EXPANDED_H);
+
+    // sync_floating_height tracks rows.len()
+    let mut st = AppState::new(WindowMode::FloatingBar);
+    st.on_text_changed("pdf".into());
+    st.rows = (0..4)
+        .map(|i| ResultRow {
+            drive: b'C',
+            entry_idx: i,
+            name: format!("doc_{i}.pdf"),
+            parent_path: r"C:\Docs".into(),
+            is_dir: false,
+        })
+        .collect();
+    assert!(st.sync_floating_height());
+    assert_eq!(st.anim_target, floating_target_height(4));
+
+    // Smart shortened paths
+    assert_eq!(short_parent_path(r"D:\Backups", 3), r"D:\Backups");
+    assert_eq!(
+        short_parent_path(r"C:\Users\Blue\OneDrive\Documentos\Trabajo\2026", 2),
+        r"…\Trabajo\2026"
+    );
+
+    // Type badges
+    assert_eq!(file_type_badge("carpetas", true), "DIR");
+    assert_eq!(file_type_badge("informe.pdf", false), "PDF");
+    assert_eq!(file_type_badge("main.rs", false), "RS");
+    assert_eq!(file_type_badge("README", false), "FILE");
+
+    // Relative time
+    let now = 1_700_000_000;
+    assert_eq!(format_relative_time(Some(now - 20), now, "2026-12-20 05:00", true), "ahora");
+    assert_eq!(format_relative_time(Some(now - 600), now, "2026-12-20 05:00", true), "hace 10 min");
+    assert_eq!(format_relative_time(Some(now - 7200), now, "2026-12-20 05:00", true), "hace 2 h");
+    assert_eq!(format_relative_time(Some(now - 90_000), now, "2026-12-19 05:00", true), "ayer");
+    assert_eq!(
+        format_relative_time(Some(now - 10 * 86_400), now, "2026-12-10 05:00", true),
+        "10 dic 2026"
+    );
+    assert_eq!(format_relative_time(Some(now - 90_000), now, "2026-12-19 05:00", false), "yesterday");
+
+    // Query match highlighting (multi-word, merged, UTF-8 safe & case-insensitive)
+    assert_eq!(
+        find_query_match_ranges("Informe_2026.pdf", "informe"),
+        vec![(0, 7)]
+    );
+    assert_eq!(
+        find_query_match_ranges("ChatGPT Image 2026.png", "chatgpt png"),
+        vec![(0, 7), (19, 22)]
+    );
+    assert_eq!(
+        find_query_match_ranges("ChatGPT Image.png", "chat gpt"),
+        vec![(0, 7)]
+    );
+    assert_eq!(
+        find_query_match_ranges("niño_feliz.png", "niño png"),
+        vec![(0, 5), (12, 15)]
+    );
+    assert!(find_query_match_ranges("reporte.docx", "xyz").is_empty());
+}
+
+#[test]
+fn floating_entrance_spring_and_center_expand_curves() {
+    // Default is SpringPop
+    let mut st = AppState::new(WindowMode::Hidden);
+    assert_eq!(st.floating_entrance_style, FloatingEntranceStyle::SpringPop);
+    st.on_global_hotkey();
+    assert!(st.entrance_active);
+
+    // SpringPop: starts at 0.92, overshoots > 1.0 mid-way, settles cleanly at 1.0
+    let s0 = eval_floating_entrance(FloatingEntranceStyle::SpringPop, 0.0);
+    assert!((s0.scale - 0.92).abs() < 0.001);
+    assert_eq!(s0.alpha, 0.0);
+    let s_mid = eval_floating_entrance(FloatingEntranceStyle::SpringPop, 0.42);
+    assert!(s_mid.scale > 1.0, "expected spring overshoot, got {}", s_mid.scale);
+    let s_end = eval_floating_entrance(FloatingEntranceStyle::SpringPop, 1.0);
+    assert_eq!(s_end.scale, 1.0);
+    assert_eq!(s_end.alpha, 1.0);
+
+    // CenterExpand: starts at 0.45 width, expands monotonically to 1.0 without scale change
+    let c0 = eval_floating_entrance(FloatingEntranceStyle::CenterExpand, 0.0);
+    assert!((c0.width_frac - 0.45).abs() < 0.001);
+    assert_eq!(c0.scale, 1.0);
+    let c_mid = eval_floating_entrance(FloatingEntranceStyle::CenterExpand, 0.3);
+    assert!(c_mid.width_frac > c0.width_frac && c_mid.width_frac < 1.0);
+    let c_end = eval_floating_entrance(FloatingEntranceStyle::CenterExpand, 1.0);
+    assert_eq!(c_end.width_frac, 1.0);
+    assert_eq!(c_end.alpha, 1.0);
+}
+
+#[test]
+fn floating_row_action_focus_left_right_navigation() {
+    let mut st = AppState::new(WindowMode::FloatingBar);
+    st.rows = vec![ResultRow {
+        drive: b'C',
+        entry_idx: 1,
+        name: "ChatGPT.png".into(),
+        parent_path: r"C:\Users\Blue\Pictures".into(),
+        is_dir: false,
+    }];
+    // Before selecting a row, arrows stay in text input
+    assert!(!st.step_action_focus(1));
+    assert!(!st.step_action_focus(-1));
+
+    // After selecting a row, Right -> Reveal -> Copy; Left -> Reveal -> None
+    st.move_selection(0);
+    assert!(st.has_user_selection);
+    assert_eq!(st.action_focus, RowActionFocus::None);
+
+    assert!(st.step_action_focus(1));
+    assert_eq!(st.action_focus, RowActionFocus::Reveal);
+
+    assert!(st.step_action_focus(1));
+    assert_eq!(st.action_focus, RowActionFocus::Copy);
+
+    assert!(st.step_action_focus(-1));
+    assert_eq!(st.action_focus, RowActionFocus::Reveal);
+
+    assert!(st.step_action_focus(-1));
+    assert_eq!(st.action_focus, RowActionFocus::None);
+
+    // Moving vertically resets action focus
+    st.step_action_focus(1);
+    st.move_selection(1);
+    assert_eq!(st.action_focus, RowActionFocus::None);
+}
+
+#[test]
+fn dynamic_column_order_and_reorder() {
+    use desktop_search_ui::config::TableColumn as C;
+
+    let mut cfg = AppConfig::default();
+    assert_eq!(
+        cfg.visible_columns(),
+        vec![C::Name, C::Location, C::Size, C::Modified]
+    );
+
+    // Move Location before Name
+    cfg.move_column(C::Location, 0);
+    assert_eq!(
+        cfg.visible_columns(),
+        vec![C::Location, C::Name, C::Size, C::Modified]
+    );
+
+    // Move Name to the very end
+    cfg.move_column(C::Name, 4);
+    assert_eq!(
+        cfg.visible_columns(),
+        vec![C::Location, C::Size, C::Modified, C::Name]
+    );
+
+    // Resizing Size persists inside TableColumnWidths
+    cfg.col_widths.set(C::Size, 220);
+    assert_eq!(cfg.col_widths.get(C::Size), 220);
 }

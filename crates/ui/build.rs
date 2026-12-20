@@ -71,7 +71,7 @@ fn to_white_rgba_straight(pixmap: &tiny_skia::Pixmap) -> Vec<u8> {
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let icons_dir = manifest_dir.join("..").join("..").join("icons everything");
+    let icons_dir = manifest_dir.join("..").join("..").join("assets").join("ui-icons");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
     for (name, file) in ICONS {

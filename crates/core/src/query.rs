@@ -82,9 +82,21 @@ impl Query {
     pub fn matches(&self, name: &str, is_dir: bool) -> bool {
         match self.filter {
             FilterKind::All => {}
-            FilterKind::FoldersOnly if !is_dir => return false,
-            FilterKind::FilesOnly if is_dir => return false,
-            _ => {}
+            FilterKind::FoldersOnly => {
+                if !is_dir {
+                    return false;
+                }
+            }
+            FilterKind::FilesOnly => {
+                if is_dir {
+                    return false;
+                }
+            }
+            cat => {
+                if is_dir || !matches_filter_category(name, cat) {
+                    return false;
+                }
+            }
         }
         for clause in &self.clauses {
             let mut any = false;
@@ -99,6 +111,47 @@ impl Query {
             }
         }
         true
+    }
+}
+
+#[inline]
+fn matches_filter_category(name: &str, cat: FilterKind) -> bool {
+    let Some((_, ext_raw)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let ext = ext_raw.to_ascii_lowercase();
+    match cat {
+        FilterKind::Images => matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "heic" | "tiff"
+                | "tif" | "avif" | "raw" | "psd"
+        ),
+        FilterKind::Documents => matches!(
+            ext.as_str(),
+            "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp"
+                | "rtf" | "txt" | "md" | "csv" | "epub"
+        ),
+        FilterKind::Media => matches!(
+            ext.as_str(),
+            "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "mp3" | "wav" | "flac" | "ogg"
+                | "m4a" | "aac" | "wma"
+        ),
+        FilterKind::Archives => matches!(
+            ext.as_str(),
+            "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "iso"
+        ),
+        FilterKind::Code => matches!(
+            ext.as_str(),
+            "rs" | "py" | "js" | "ts" | "jsx" | "tsx" | "mjs" | "cjs" | "c" | "h" | "cpp"
+                | "hpp" | "cs" | "java" | "kt" | "go" | "rb" | "php" | "sql" | "html" | "htm"
+                | "css" | "scss" | "less" | "json" | "toml" | "yaml" | "yml" | "xml" | "sh"
+                | "ps1" | "bat" | "dart" | "swift" | "lua"
+        ),
+        FilterKind::Executables => matches!(
+            ext.as_str(),
+            "exe" | "msi" | "appx" | "msix" | "bat" | "cmd" | "ps1" | "lnk" | "com"
+        ),
+        _ => true,
     }
 }
 

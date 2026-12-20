@@ -1,115 +1,155 @@
-# FeatherFind
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="JustFind logo" width="88" height="88" />
+</p>
 
-> *Búsqueda peso pluma:* un buscador instantáneo de archivos para Windows escrito íntegramente en **Rust**, inspirado en la velocidad legendaria de **Voidtools Everything**, con una interfaz moderna híbrida y un enfoque estricto en eficiencia de memoria.
+<h1 align="center">JustFind</h1>
 
----
+<p align="center">
+  <strong>Búsqueda instantánea NTFS en Rust.</strong><br />
+  Buscador local de archivos en milisegundos con interfaz híbrida nativa para Windows 10 y 11.
+</p>
 
-## Inspiración
+<p align="center">
+  <a href="#funciones">Funciones</a> ·
+  <a href="#instalación">Instalación</a> ·
+  <a href="#inicio-rápido">Inicio rápido</a> ·
+  <a href="#lo-más-destacado">Destacados</a> ·
+  <a href="docs/designs/ntfs-file-indexer-design.md">Arquitectura</a>
+</p>
 
-**Voidtools Everything** demostró que buscar entre millones de archivos en Windows puede ser instantáneo cuando se aprovecha directamente la tabla maestra de archivos (`$MFT`) y el diario de cambios (`USN Journal`) de NTFS en lugar de recorrer carpetas una por una.
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-stable%20x64-3B82F6?style=flat-square&labelColor=24292f" alt="Rust" />
+  <img src="https://img.shields.io/badge/Plataforma-Windows%2010%20%2F%2011-3B82F6?style=flat-square&labelColor=24292f" alt="Windows 10 / 11" />
+  <img src="https://img.shields.io/badge/RAM%20privada-%E2%89%A4%2050%20MB-3B82F6?style=flat-square&labelColor=24292f" alt="RAM menor o igual a 50 MB" />
+</p>
 
-**FeatherFind** nace como un homenaje y una reinterpretación moderna de esa idea: conservar la filosofía de búsqueda en milisegundos y la arquitectura limpia de servicio + cliente sin privilegios, explorando hasta dónde se puede llevar la **eficiencia de memoria**, la **estética nativa** y una **experiencia de uso híbrida** (ventana clásica + barra flotante rápida) usando Rust desde cero.
+JustFind indexa directamente la tabla maestra de archivos (`$MFT`) de NTFS y escucha cambios en tiempo real con el diario `USN` mediante un servicio liviano en segundo plano. Inspirado en la velocidad de Voidtools Everything, ofrece una experiencia híbrida (ventana completa y cápsula flotante invocable desde cualquier aplicación) sin superar ~50 MB de RAM privada combinada.
 
----
+**Requiere Windows 10/11 (x64) con volúmenes NTFS y privilegios de administrador una sola vez para instalar el servicio de indexado.**
 
-## Lenguaje y arquitectura
+<p align="center">
+  <img src="docs/assets/main-dark.jpg" alt="JustFind — Ventana principal con más de 2 millones de archivos indexados" width="760" />
+</p>
 
-Todo el proyecto está escrito en **100 % Rust** (`stable-x86_64-pc-windows-msvc`), dividido en crates pequeños y bien separados:
+<details>
+  <summary><strong>Ver en acción</strong> — Cápsula compacta y variantes de tema</summary>
+  <p align="center">
+    <img src="docs/assets/floating-compact.png" alt="Cápsula de búsqueda flotante compacta" width="560" />
+  </p>
+  <p align="center">
+    <img src="docs/assets/main-obsidian.jpg" alt="JustFind — Tema Obsidiana" width="370" />
+    <img src="docs/assets/main-midnight.jpg" alt="JustFind — Tema Midnight" width="370" />
+  </p>
+</details>
 
-- **`crates/core`** — Motor de búsqueda paralelo (`memchr2`), formato binario en disco **SoA (Structure of Arrays)** mapeado con `mmap` y protocolo IPC con validación estricta de tamaño. *(Diseñado para ser multiplataforma.)*
-- **`crates/service`** — Servicio nativo de Windows (`LocalSystem`) que lee la `$MFT` de volúmenes NTFS, mantiene el índice sincronizado en tiempo real mediante `USN Journal` y atiende consultas por Named Pipe (`\\.\pipe\rust_everything_ipc`).
-- **`crates/ui`** — Cliente gráfico sin privilegios elevados renderizado directamente sobre **Win32 + Direct2D + DirectWrite** (sin Electron, sin navegador embebido y sin motores pesados), con **~12–18 MB de RAM privada** en la interfaz.
-- **`crates/installer`** — Asistente instalador nativo de Windows en un solo `.exe` (~2.1 MB) que empaqueta ambos ejecutables, solicita UAC una sola vez, instala el servicio y registra el desinstalador en Configuración de Windows.
-
----
-
-## ¿Qué cambia y qué aporta de nuevo?
-
-Sin perder el respeto por Everything ni por otros buscadores de escritorio, este proyecto explora un enfoque distinto en cinco áreas clave:
-
-### 1. Experiencia híbrida: Ventana completa + Barra flotante tipo Spotlight
-Además de la ventana clásica con tabla de resultados y menús (`Archivo`, `Ver`, `Filtros`, `Opciones`), incluye una **barra flotante minimalista** invocable desde cualquier aplicación mediante un **atajo global personalizable** (usando `RegisterHotKey` nativo de Windows):
-- Aparece como una cápsula compacta con **antialiasing alfa real de 8 bits** (`WS_EX_LAYERED` + `UpdateLayeredWindow`, sin dientes de sierra).
-- Se despliega y contrae con animación fluida a **60+ Hz** al empezar a escribir.
-- Si está vacía, se oculta automáticamente al presionar `Esc` o hacer clic fuera; si ya escribiste texto, conserva tu búsqueda al cambiar a otra ventana para que puedas consultar sin perder el contexto.
-
-### 2. Consumo de memoria estrictamente acotado (≤ 50 MB privados)
-- **Índice `mmap` SoA en disco:** Los nombres y punteros viven en archivos binarios mapeados en memoria (`%ProgramData%\RustEverything`), evitando duplicar el árbol completo en el heap.
-- **Metadatos bajo demanda en lote acotado (~10 KB RAM):** Las fechas de modificación y tamaños se consultan únicamente para el lote visible (~64 filas) con reemplazo atómico sin parpadeos; al scrollear, el lote anterior se descarga automáticamente.
-- **Trim automático en bandeja:** Al cerrar la ventana principal hacia la bandeja del sistema, la UI libera su *working set* (`EmptyWorkingSet`) manteniéndose lista para el atajo global con consumo mínimo.
-- **Medición real en Windows:** ~12–18 MB privados en `everything-ui.exe` y ~29 MB privados en `everything-service.exe` (~47 MB combinados con todo el disco indexado).
-
-### 3. Estética unificada, personalizable y 100 % nativa
-- **Diseño tokenizado desde Figma:** Dos temas unificados (`Oscuro` y `Claro`) con sincronización automática del modo oscuro en la barra de título nativa del sistema (`DWMWA_USE_IMMERSIVE_DARK_MODE`).
-- **Controles nativos del sistema:** Barra de título nativa redimensionable, menú contextual real de Windows (`IContextMenu` al clic derecho o `Shift + F10`) e iconos nativos del sistema operativo por tipo de archivo (`SHGetFileInfoW`).
-- **`Info bar` contextual y flexible:** Cápsula inferior que adapta dinámicamente su ancho: muestra el total de archivos indexados cuando navegas, y al seleccionar un archivo muestra a simple vista `Nombre • Tamaño/Carpeta • Ubicación • Fecha de modificación`.
-- **Columnas interactivas:** Encabezados (`Nombre | Ubicación | Fecha de modificación`) con separadores arrastrables y ordenamiento ascendente/descendente (`▲`/`▼`) sin reservar memoria permanente adicional.
-
-### 4. Scroll en vivo por contrapresión y actualizaciones sin ruido
-- **Scroll fluido `O(1)` con *backpressure*:** Al arrastrar la píldora vertical (lento o rápido) o usar trackpad de precisión / rueda del mouse, la UI sincroniza el flujo de consultas con el servicio sin descartar respuestas ni encolar peticiones obsoletas, usando una curva biyectiva que mantiene movimiento visible incluso en listas de millones de archivos.
-- **Actualizaciones USN con debounce y pausa visual:** Los cambios del sistema de archivos se agrupan en lotes (`350 ms`) y esperan mientras escribes o haces scroll para evitar saltos en la vista sin perder ningún evento.
-- **Result Omissions y Pausa de actualizaciones:** Permite ocultar carpetas ruidosas (`Temp`, `Cache`, `$Recycle.Bin`, `.tmp`) en tiempo real sin reindexar, y pausar/reanudar la actualización del índice desde `Opciones`.
-
-### 5. Tabla unificada de atajos modernos (preparada para multiplataforma)
-Todos los atajos de edición, navegación y acciones viven en una única tabla lógica (`crates/ui/src/shortcuts.rs`) desacoplada del sistema operativo:
-- **Edición en búsqueda:** `Ctrl + S` / `Ctrl + A` (seleccionar todo), `Ctrl + C/X/V`, `Ctrl + Backspace` (borrar palabra), `←/→/Home/End` (con `Shift` para selección visual).
-- **Navegación y acciones:** `↑/↓` con auto-scroll, `PageUp`/`PageDown`, `Ctrl + Home`/`End`, `Enter` (abrir), `Ctrl + Enter` (mostrar en carpeta), `Ctrl + Shift + C` (copiar ruta), `Shift + F10` (menú contextual), `Ctrl + F`/`L`, `F5`, `Ctrl + ,` (configuración) y `F11`.
+<p align="center">
+  <a href="#funciones">Funciones</a> ·
+  <a href="#instalación">Instalación</a> ·
+  <a href="#inicio-rápido">Inicio rápido</a> ·
+  <a href="#lo-más-destacado">Lo más destacado</a> ·
+  <a href="#ayuda-y-documentación">Documentación</a> ·
+  <a href="#contribuir-y-licencia">Contribuir</a>
+</p>
 
 ---
 
-## Comparativa rápida frente al enfoque clásico
+## Funciones
 
-| Aspecto | Enfoque clásico | FeatherFind |
-| :--- | :--- | :--- |
-| **Lenguaje** | C / Win32 clásico | **Rust** (seguridad de memoria, sin GC) |
-| **Renderizado UI** | Controles Win32 / GDI | **Win32 + Direct2D + DirectWrite** (acelerado, 60 Hz) |
-| **Modos de uso** | Ventana principal | **Híbrido:** Ventana completa + **Barra flotante antialiaseada** |
-| **Metadatos en RAM** | Caché amplia en memoria | **Lote visible acotado (~64 filas, ~10 KB)** con swap atómico |
-| **Estética y temas** | Clásica del sistema | **Tokens modernos (Figma)**, Oscuro/Claro + `Info bar` contextual |
-| **Actualización en scroll** | Lista completa en memoria | **Paginación `O(1)` + *backpressure*** sobre `mmap` |
-| **Instalación** | Instalador dedicado | **Asistente nativo único en Rust** (`RustEverything-Setup.exe`) |
+| Función | Qué puedes hacer |
+| :--- | :--- |
+| **Indexado NTFS en tiempo real** | Escanea millones de rutas desde la `$MFT` en segundos y actualiza creaciones, borrados y renombrados al instante con `USN Journal`. |
+| **Ranking inteligente Top-K** | Prioriza archivos personales e imágenes en tus carpetas sobre librerías `.dll`, temporales o dependencias como `node_modules`. |
+| **Interfaz híbrida** | Alterna entre la ventana completa con columnas y una barra flotante antialiaseada invocable con un atajo global (`Alt + Space` por defecto). |
+| **Filtros y sintaxis rápida** | Filtra por categorías (`Imágenes`, `Documentos`, `Audio y video`, `Comprimidos`, `Código`, `Ejecutables`, carpetas) o usa operadores (`ext:`, `folder:`, `file:`, `\|`, `!`). |
+| **Columnas libres y redimensionables** | Reordena `Nombre`, `Ubicación`, `Tipo`, `Tamaño` y `Fecha` arrastrando encabezados y ajusta el ancho de cualquier columna. |
+| **Info bar modular** | Muestra las etiquetas que elijas (`Tipo`, `Tamaño`, `Ubicación`, `Modificado`, `Creado`, `Atributos`, `Disco`), con clic para copiar o abrir en el Explorador. |
+| **Selector HSV estilo estudio** | Personaliza `Background`, `Foreground` y `Accent` en vivo con selector HSV o elige entre 7 temas predefinidos claros y oscuros. |
+| **Consumo estricto de memoria** | Usa un índice `mmap` en disco y carga metadatos solo para el lote visible en pantalla (~10 KB en UI), liberando memoria al ocultarse a la bandeja. |
 
 ---
 
-## Instalación rápida
+## Instalación
 
-### Opción 1 — Instalador nativo (`.exe` único)
-Genera y ejecuta el asistente instalador de Windows:
+### Opción 1 — Compilar y empaquetar el instalador nativo (`.exe`)
+
+Requiere **Rust** (`stable-x86_64-pc-windows-msvc`) y **Visual Studio C++ Build Tools**:
+
 ```powershell
-.\scripts\build-installer.ps1
-.\dist\RustEverything-Setup.exe
+git clone https://github.com/Noukah/JustFind.git
+cd JustFind
+powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
+.\dist\FileSearch-Setup.exe
 ```
-El asistente permite aceptar términos, elegir el disco/carpeta de destino (`C:`, `D:`, etc.), crear accesos directos y registrar el servicio + desinstalador en Configuración de Windows.
 
-### Opción 2 — Compilación manual desde código fuente
-
-**Requisitos:** Windows 10/11 (`x86_64`), Rust (`stable-x86_64-pc-windows-msvc`) y Visual Studio Build Tools (Windows SDK).
+### Opción 2 — Ejecutar directamente en desarrollo
 
 ```powershell
-# Ejecutar pruebas del workspace
-cargo test --workspace
-
-# Compilar en modo release
 cargo build --workspace --release
+# En una PowerShell como Administrador:
+.\target\release\ntfs-index-service.exe console
+# En otra ventana normal:
+.\target\release\desktop-search-ui.exe
 ```
-
-Instalar el servicio de Windows (en PowerShell como **Administrador**):
-```powershell
-.\target\release\everything-service.exe install
-.\target\release\everything-ui.exe
-```
-
-Modo de depuración en consola (sin registrar el servicio):
-```powershell
-.\target\release\everything-service.exe console
-.\target\release\everything-ui.exe
-```
-
-> **Aviso de privacidad en equipos compartidos:** al igual que cualquier indexador basado en la `$MFT` de NTFS, el servicio lee nombres y rutas a nivel de volumen sin filtrar por ACL de usuario. Los nombres de archivos de otros perfiles pueden aparecer en resultados, aunque Windows mantiene intactos los permisos NTFS al intentar abrirlos.
 
 ---
 
-## Estado y hoja de ruta
+## Inicio rápido
 
-- **Windows (`x86_64`):** Funcional, compilado y empaquetado con instalador nativo.
-- **macOS y Linux:** La capa `core` (índice `mmap`, búsqueda paralela, IPC) y la lógica de UI (`state`, `config`, `i18n`, `shortcuts`) ya están desacopladas para facilitar futuros backends nativos (`FSEvents`/`AppKit` en macOS y `fanotify`/`Wayland-X11` en Linux).
+1. Ejecuta `FileSearch-Setup.exe`, elige tu carpeta de instalación y marca si deseas iniciar JustFind con Windows.
+2. Espera unos segundos a que `NtfsIndexService` complete la lectura inicial de tus discos NTFS (verás el progreso real `%` en la barra inferior).
+3. Pulsa **`Alt + Space`** desde cualquier ventana para abrir la búsqueda flotante, escribe para filtrar y usa `↑`/`↓` + `Enter` para abrir, o **`→`** para elegir **`Carpeta`** / **`Copiar`**.
+
+---
+
+## Lo más destacado
+
+### Barra flotante antialiaseada con acciones rápidas
+
+La cápsula flotante ajusta su altura dinámicamente entre **1 y 9 resultados**, resalta todas las palabras coincidentes y permite navegar con `↑`/`↓`/`←`/`→` o clic derecho nativo del sistema para abrir, copiar ruta o revelar en el Explorador sin salir de tu flujo.
+
+<p align="center">
+  <img src="docs/assets/floating-expanded.jpg" alt="JustFind — Barra flotante desplegada con badges, tamaños, fechas relativas y acciones" width="420" />
+</p>
+
+### Temas personalizados (`Background`, `Foreground`, `Accent`) y retícula flexible
+
+Personaliza cada token de color con el selector HSV integrado o cambia de tema en un clic desde `...`, manteniendo sincronizados el marco nativo de Windows, la barra flotante y la `Info bar` inferior.
+
+<p align="center">
+  <img src="docs/assets/main-forest.jpg" alt="JustFind — Ventana principal con tema Forest, resaltado contrastado y columnas personalizadas" width="520" />
+</p>
+
+---
+
+## Ayuda y documentación
+
+| Si quieres… | Lee |
+| :--- | :--- |
+| Entender la arquitectura interna (`$MFT`, `USN`, `mmap`, IPC) | [docs/designs/ntfs-file-indexer-design.md](docs/designs/ntfs-file-indexer-design.md) |
+| Consultar o modificar los atajos de teclado | [crates/ui/src/shortcuts.rs](crates/ui/src/shortcuts.rs) |
+| Revisar operadores de consulta y filtros por categoría | [crates/core/src/query.rs](crates/core/src/query.rs) |
+| Ver cómo se puntúa la relevancia Top-K | [crates/core/src/relevance.rs](crates/core/src/relevance.rs) |
+| Compilar el instalador único de Windows | [scripts/build-installer.ps1](scripts/build-installer.ps1) |
+
+---
+
+## Contribuir y licencia
+
+Las contribuciones, reportes de errores y sugerencias de diseño son bienvenidos mediante *Issues* y *Pull Requests*. Antes de enviar cambios, verifica que el workspace compile limpio y pase todas las pruebas:
+
+```powershell
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+**Licencia:** `[TODO: Añadir archivo LICENSE (MIT / Apache-2.0) en la raíz del repositorio]`
+
+<p align="center">
+  <a href="https://www.star-history.com/#Noukah/JustFind&Date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Noukah/JustFind&type=Date&theme=dark" />
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Noukah/JustFind&type=Date" />
+      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=Noukah/JustFind&type=Date" width="680" />
+    </picture>
+  </a>
+</p>

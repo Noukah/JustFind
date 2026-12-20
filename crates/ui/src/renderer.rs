@@ -1,13 +1,24 @@
+use crate::color_picker::ColorPickerCache;
 use crate::icons::IconSet;
-use crate::metadata::{format_size, MetadataCache};
-use everything_core::ipc::{SortColumn, SortOrder};
-use everything_ui::config::{parse_hex_rgba, AppConfig, LanguagePref, ThemePreset};
-use everything_ui::i18n::Strings;
-use everything_ui::state::{
-    join_row_path, AppState, WindowMode, FLOATING_COMPACT_H, FLOATING_EXPANDED_H, FLOATING_W,
-    MAIN_H, MAIN_W,
+use crate::metadata::{format_attributes, format_size, MetadataCache};
+use file_index_core::ipc::{SortColumn, SortOrder};
+use file_index_core::relevance::classify_match_relevance;
+use desktop_search_ui::config::{
+    hex_to_hsv, parse_hex_rgba, AppConfig, ColorTokenTarget, LanguagePref, TableColumn,
+    ThemePreset,
 };
+use desktop_search_ui::format_helpers::{
+    file_type_badge, find_query_match_ranges, format_relative_time, short_parent_path,
+};
+use desktop_search_ui::i18n::Strings;
+use desktop_search_ui::state::{
+    join_row_path, AppState, RowActionFocus, WindowMode, FLOATING_COMPACT_H, FLOATING_EXPANDED_H,
+    FLOATING_FOOTER_H, FLOATING_HEADER_H, FLOATING_LIST_PAD_Y, FLOATING_MAX_ROWS, FLOATING_ROW_H,
+    FLOATING_W, MAIN_H, MAIN_W,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{w, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
@@ -35,7 +46,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, UpdateLayeredWindow, ULW_ALPHA};
 
 pub const ROW_HEIGHT_MAIN: f32 = 32.0;
-pub const ROW_HEIGHT_FLOAT: f32 = 42.0;
+pub const ROW_HEIGHT_FLOAT: f32 = FLOATING_ROW_H;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RectF {
@@ -68,20 +79,33 @@ pub enum HitTarget {
     BtnMore,
     BtnClear,
     SearchInput,
-    ColHeader(SortColumn),
-    ColDivider(usize), // 0 = Nombre|Ubicación, 1 = Ubicación|Fecha
+    ColHeader(TableColumn),
+    ColDivider(usize), // index between visible col[i] and col[i + 1]
     ResultRow(usize),
+    RowActionReveal(usize),
+    RowActionCopy(usize),
     ScrollbarTrack,
     ScrollbarThumb,
     ResizeGrip,
     OverlayBackdrop,
     OverlayPanel,
     SettingsTheme(ThemePreset),
+    SettingsColorTarget(ColorTokenTarget),
+    SettingsColorSvPad,
+    SettingsColorHueBar,
+    SettingsColorReset,
+    SettingsToggleRelativeDates,
+    SettingsToggleDimWeak,
+    SettingsEntrance(bool),
     SettingsLang(LanguagePref),
     SettingsHotkey,
     SettingsToggleStartup,
     SettingsOpenFloating,
     SettingsClose,
+    InfoBarName,
+    InfoBarLocation,
+    InfoBarArea,
+    InfoTagToggle(usize),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -156,11 +180,19 @@ pub struct Renderer {
     fmt_row: IDWriteTextFormat,
     fmt_row_sub: IDWriteTextFormat,
     fmt_info: IDWriteTextFormat,
+    fmt_badge: IDWriteTextFormat,
+    fmt_footer: IDWriteTextFormat,
     pub hit_boxes: Vec<(RectF, HitTarget)>,
     pub scrollbar: ScrollbarMetrics,
     pub visible_rows: usize,
     pub table_x: f32,
     pub table_w: f32,
+    pub col_layout: Vec<(TableColumn, f32, f32)>,
+    pub drag_col_drop_slot: Option<usize>,
+    pub color_picker: ColorPickerCache,
+    pub active_color_target: ColorTokenTarget,
+    pub sv_rect: RectF,
+    pub hue_rect: RectF,
 }
 
 fn format_count(n: u64) -> String {
@@ -253,6 +285,8 @@ impl Renderer {
                 fmt_row: make_format(&dwrite, DWRITE_FONT_WEIGHT_REGULAR, 13.5, true)?,
                 fmt_row_sub: make_format(&dwrite, DWRITE_FONT_WEIGHT_REGULAR, 12.0, true)?,
                 fmt_info: make_format(&dwrite, DWRITE_FONT_WEIGHT_MEDIUM, 12.5, true)?,
+                fmt_badge: make_format(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.5, true)?,
+                fmt_footer: make_format(&dwrite, DWRITE_FONT_WEIGHT_REGULAR, 11.5, true)?,
                 dwrite,
                 target,
                 icons,
@@ -264,6 +298,12 @@ impl Renderer {
                 visible_rows: 14,
                 table_x: 16.0,
                 table_w: 785.0,
+                col_layout: Vec::with_capacity(5),
+                drag_col_drop_slot: None,
+                color_picker: ColorPickerCache::new(),
+                active_color_target: ColorTokenTarget::Accent,
+                sv_rect: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+                hue_rect: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
             })
         }
     }
@@ -384,6 +424,7 @@ impl Renderer {
         width_dip: f32,
         height_dip: f32,
         hover: HitTarget,
+        copied_toast: bool,
     ) {
         self.hit_boxes.clear();
         unsafe {
@@ -394,7 +435,16 @@ impl Renderer {
 
         match state.mode {
             WindowMode::MainWindow => {
-                self.paint_main_window(state, cfg, strings, meta, width_dip, height_dip, hover);
+                self.paint_main_window(
+                    state,
+                    cfg,
+                    strings,
+                    meta,
+                    width_dip,
+                    height_dip,
+                    hover,
+                    copied_toast,
+                );
             }
             WindowMode::FloatingBar | WindowMode::Hidden => {}
         }
@@ -420,14 +470,28 @@ impl Renderer {
         state: &AppState,
         cfg: &AppConfig,
         strings: &Strings,
+        meta: &MetadataCache,
+        copied_toast: bool,
         hover: HitTarget,
     ) {
         self.hit_boxes.clear();
         let scale = dpi / 96.0;
         let card_h = state.anim_height.max(FLOATING_COMPACT_H);
-        let w_px = (FLOATING_W * scale).round().max(1.0) as i32;
-        let h_px = (card_h * scale).round().max(1.0) as i32;
-        let max_h_px = (FLOATING_EXPANDED_H * scale).round().max(h_px as f32) as i32;
+        let entrance = state.floating_entrance_frame();
+        let pad_x_dip = if (entrance.scale - 1.0).abs() > 0.0005 {
+            12.0_f32
+        } else {
+            0.0_f32
+        };
+        let pad_y_dip = if (entrance.scale - 1.0).abs() > 0.0005 {
+            8.0_f32
+        } else {
+            0.0_f32
+        };
+        let w_px = ((FLOATING_W + pad_x_dip * 2.0) * scale).round().max(1.0) as i32;
+        let h_px = ((card_h + pad_y_dip * 2.0) * scale).round().max(1.0) as i32;
+        let max_w_px = ((FLOATING_W + 24.0) * scale).round().max(w_px as f32) as i32;
+        let max_h_px = ((FLOATING_EXPANDED_H + 16.0) * scale).round().max(h_px as f32) as i32;
 
         if self.dc_target.is_none() {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -453,7 +517,7 @@ impl Renderer {
         unsafe {
             let screen_dc = GetDC(HWND::default());
             let need_realloc = match &self.layered_surface {
-                Some(surf) => surf.w_px != w_px || surf.max_h_px < max_h_px,
+                Some(surf) => surf.w_px < max_w_px || surf.max_h_px < max_h_px,
                 None => true,
             };
             if need_realloc {
@@ -462,7 +526,7 @@ impl Renderer {
                 let bmi = BITMAPINFO {
                     bmiHeader: BITMAPINFOHEADER {
                         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w_px,
+                        biWidth: max_w_px,
                         biHeight: -max_h_px, // top-down DIB
                         biPlanes: 1,
                         biBitCount: 32,
@@ -479,7 +543,7 @@ impl Renderer {
                             mem_dc,
                             dib,
                             old_bmp,
-                            w_px,
+                            w_px: max_w_px,
                             max_h_px,
                         });
                     }
@@ -509,17 +573,45 @@ impl Renderer {
                     a: 0.0,
                 }));
 
-                self.draw_floating_contents(&dc_rt, state, cfg, strings, hover, card_h);
+                let cx = FLOATING_W * 0.5;
+                let cy = card_h * 0.5;
+                let s = entrance.scale;
+                let mat = Matrix3x2 {
+                    M11: s,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: s,
+                    M31: cx - cx * s + pad_x_dip,
+                    M32: cy - cy * s + pad_y_dip,
+                };
+                dc_rt.SetTransform(&mat);
 
+                self.draw_floating_contents(
+                    &dc_rt,
+                    state,
+                    cfg,
+                    strings,
+                    meta,
+                    copied_toast,
+                    hover,
+                    card_h,
+                    entrance.width_frac,
+                );
+
+                dc_rt.SetTransform(&Matrix3x2::identity());
                 let _ = dc_rt.EndDraw(None, None);
 
-                let pt_dst = POINT { x: x_px, y: y_px };
+                let pt_dst = POINT {
+                    x: x_px - (pad_x_dip * scale).round() as i32,
+                    y: y_px - (pad_y_dip * scale).round() as i32,
+                };
                 let sz = SIZE { cx: w_px, cy: h_px };
                 let pt_src = POINT { x: 0, y: 0 };
+                let const_alpha = (entrance.alpha * 255.0).round().clamp(0.0, 255.0) as u8;
                 let blend = BLENDFUNCTION {
                     BlendOp: AC_SRC_OVER as u8,
                     BlendFlags: 0,
-                    SourceConstantAlpha: 255,
+                    SourceConstantAlpha: const_alpha,
                     AlphaFormat: AC_SRC_ALPHA as u8,
                 };
                 let _ = UpdateLayeredWindow(
@@ -549,14 +641,14 @@ impl Renderer {
         w: f32,
         h: f32,
         hover: HitTarget,
+        copied_toast: bool,
     ) {
-        let dark = cfg.theme_preset.is_dark();
+        let dark = cfg.is_dark();
         let t = &cfg.theme_tokens;
         let Ok(b_search) = self.brush(&t.bg_search_bar) else { return };
         let Ok(b_search_txt) = self.brush(&t.text_search_bar) else { return };
         let Ok(b_ph) = self.brush(&t.text_placeholder) else { return };
         let Ok(b_menu) = self.brush(&t.menu_text) else { return };
-        let Ok(b_hdr) = self.brush(&t.bg_header) else { return };
         let Ok(b_info) = self.brush(&t.bg_info_bar) else { return };
         let Ok(b_sel) = self.brush(&t.bg_row_selected) else { return };
         let Ok(b_hov) = self.brush(&t.bg_row_hover) else { return };
@@ -569,7 +661,7 @@ impl Renderer {
         let h = h.max(320.0);
         let pad = 16.0;
 
-        // 1. Top nav bar menus (`Archivo`, `Ver`, `Filtros`, `Opciones` + `...`) — Figma 20:224
+        // 1. Top nav bar menus (`Archivo`, `Ver`, `Filtros`, `Opciones` + `...`)
         let menus = [
             strings.menu_file,
             strings.menu_view,
@@ -577,13 +669,14 @@ impl Renderer {
             strings.menu_options,
         ];
         let mut top_bar_hits: Vec<(RectF, HitTarget)> = Vec::with_capacity(5);
-        let mut mx = pad + 12.0;
+        // Align first menu text visually with the main left rail (`pad + 0`)
+        let mut mx = pad - 8.0;
         for (idx, label) in menus.iter().enumerate() {
             let tw = self.measure_text_width(label, &self.fmt_menu, 120.0, 26.0);
             let r = RectF { x: mx, y: pad, w: tw + 16.0, h: 28.0 };
             let active = hover == HitTarget::MenuHeader(idx) || state.open_menu == Some(idx);
             if active {
-                self.fill_rounded(r, 8.0, &b_hov);
+                self.fill_rounded(r, 6.0, &b_hov);
             }
             self.draw_text(
                 label,
@@ -721,17 +814,40 @@ impl Renderer {
             );
         }
 
-        // 4. Transparent `section zone` (`Nombre | Ubicación | Fecha de modificación`) — Figma 20:139
-        let hdr_y = div_y + 8.0;
-        let hdr_h = 28.0;
+        // 4. Minimalist flat table header snapped directly under the divider line (exact T-junctions)
+        let hdr_y = div_y;
+        let hdr_h = 30.0;
+        let hdr_bottom = hdr_y + hdr_h;
         let table_x = pad;
-        let table_w = (w - pad * 2.0 - 16.0).max(300.0);
+        let table_w = (w - pad * 2.0 - 14.0).max(300.0);
         self.table_x = table_x;
         self.table_w = table_w;
 
-        let col1_w = (table_w * state.col_name_ratio).clamp(110.0, table_w - 220.0);
-        let col2_w = (table_w * state.col_loc_ratio).clamp(110.0, table_w - col1_w - 110.0);
-        let col3_w = (table_w - col1_w - col2_w).max(90.0);
+        let vis_cols = cfg.visible_columns();
+        let total_weight: f32 = vis_cols.iter().map(|&c| cfg.col_widths.get(c) as f32).sum::<f32>().max(1.0);
+        let mut widths: Vec<f32> = vis_cols
+            .iter()
+            .map(|&c| (table_w * (cfg.col_widths.get(c) as f32 / total_weight)).max(c.min_width()))
+            .collect();
+        // Normalize sum to table_w smoothly while respecting minimum widths
+        let sum_w: f32 = widths.iter().sum();
+        if sum_w > 0.0 && (sum_w - table_w).abs() > 0.5 {
+            let scale = table_w / sum_w;
+            for (cw, &c) in widths.iter_mut().zip(vis_cols.iter()) {
+                *cw = (*cw * scale).max(c.min_width().min(table_w / vis_cols.len() as f32));
+            }
+            let residual = table_w - widths.iter().sum::<f32>();
+            if let Some(last) = widths.last_mut() {
+                *last = (*last + residual).max(40.0);
+            }
+        }
+
+        self.col_layout.clear();
+        let mut cx_col = table_x;
+        for (&col, &cw) in vis_cols.iter().zip(widths.iter()) {
+            self.col_layout.push((col, cx_col, cw));
+            cx_col += cw;
+        }
 
         let sort_suffix = |col: SortColumn| -> &'static str {
             if state.sort_col == col {
@@ -744,52 +860,93 @@ impl Renderer {
             }
         };
 
-        let r_col1 = RectF { x: table_x + 8.0, y: hdr_y, w: col1_w - 14.0, h: hdr_h };
-        let r_div0 = RectF { x: table_x + col1_w - 5.0, y: hdr_y, w: 10.0, h: hdr_h };
-        let r_col2 = RectF { x: table_x + col1_w + 6.0, y: hdr_y, w: col2_w - 12.0, h: hdr_h };
-        let r_div1 = RectF { x: table_x + col1_w + col2_w - 5.0, y: hdr_y, w: 10.0, h: hdr_h };
-        let r_col3 = RectF { x: table_x + col1_w + col2_w + 6.0, y: hdr_y, w: col3_w - 8.0, h: hdr_h };
-
-        for (rect, col, label) in [
-            (r_col1, SortColumn::Name, strings.col_name),
-            (r_col2, SortColumn::Location, strings.col_location),
-            (r_col3, SortColumn::Modified, strings.col_modified),
-        ] {
-            if hover == HitTarget::ColHeader(col) {
-                self.fill_rounded(rect, 6.0, &b_hov);
-            }
-            let txt = format!("{label}{}", sort_suffix(col));
+        // Draw every visible column header uniformly (NO dimmed hover box; text lifts to full primary contrast)
+        for &(col, col_x, col_w) in &self.col_layout {
+            let rect = RectF { x: col_x + 2.0, y: hdr_y + 1.0, w: (col_w - 4.0).max(20.0), h: hdr_h - 2.0 };
+            let (label, sort_col_opt) = match col {
+                TableColumn::Name => (strings.col_name, Some(SortColumn::Name)),
+                TableColumn::Location => (strings.col_location, Some(SortColumn::Location)),
+                TableColumn::Type => (strings.col_type, None),
+                TableColumn::Size => (strings.col_size, None),
+                TableColumn::Modified => (strings.col_modified, Some(SortColumn::Modified)),
+            };
+            let is_hov = hover == HitTarget::ColHeader(col);
+            let txt = match sort_col_opt {
+                Some(sc) => format!("{label}{}", sort_suffix(sc)),
+                None => label.to_string(),
+            };
+            let txt_x = if col == TableColumn::Name { col_x + 8.0 } else { col_x + 10.0 };
             self.draw_text(
                 &txt,
                 &self.fmt_header,
-                RectF { x: rect.x + 6.0, y: rect.y, w: rect.w - 8.0, h: rect.h },
-                &b_txt,
+                RectF { x: txt_x, y: hdr_y, w: (col_w - 14.0).max(16.0), h: hdr_h },
+                if is_hov { &b_txt } else { &b_sub },
             );
             self.hit_boxes.push((rect, HitTarget::ColHeader(col)));
         }
 
-        // Draggable `|` separators
-        for (div_idx, r_d) in [(0usize, r_div0), (1usize, r_div1)] {
-            let cx = r_d.x + r_d.w * 0.5;
+        // Bottom hairline rule closing the flat table header
+        unsafe {
+            self.target.DrawLine(
+                D2D_POINT_2F { x: pad, y: hdr_bottom },
+                D2D_POINT_2F { x: w - pad, y: hdr_bottom },
+                &b_div,
+                1.0,
+                None,
+            );
+        }
+
+        // Draggable vertical hairline T-junction dividers STRICTLY inside the header (`div_y..hdr_bottom`)
+        for div_idx in 0..self.col_layout.len().saturating_sub(1) {
+            let (_, col_x, col_w) = self.col_layout[div_idx];
+            let dx = col_x + col_w;
+            let r_d = RectF { x: dx - 5.0, y: hdr_y, w: 10.0, h: hdr_h };
             let active = hover == HitTarget::ColDivider(div_idx);
             unsafe {
                 self.target.DrawLine(
-                    D2D_POINT_2F { x: cx, y: hdr_y + 5.0 },
-                    D2D_POINT_2F { x: cx, y: hdr_y + hdr_h - 5.0 },
-                    if active { &b_acc } else { &b_txt },
-                    if active { 2.0 } else { 1.2 },
+                    D2D_POINT_2F { x: dx, y: div_y },
+                    D2D_POINT_2F { x: dx, y: hdr_bottom },
+                    if active { &b_acc } else { &b_div },
+                    if active { 2.0 } else { 1.0 },
                     None,
                 );
             }
             self.hit_boxes.push((r_d, HitTarget::ColDivider(div_idx)));
         }
 
-        // 5. Results list (`Frame 13`) with native Windows icons & smooth sliding selection pill
-        let list_top = hdr_y + hdr_h + 6.0;
+        // Insertion indicator line while drag-reordering a column header
+        if let Some(slot) = self.drag_col_drop_slot {
+            let ix = if slot < self.col_layout.len() {
+                self.col_layout[slot].1
+            } else {
+                table_x + table_w
+            };
+            unsafe {
+                self.target.DrawLine(
+                    D2D_POINT_2F { x: ix, y: div_y + 2.0 },
+                    D2D_POINT_2F { x: ix, y: hdr_bottom - 2.0 },
+                    &b_acc,
+                    2.5,
+                    None,
+                );
+            }
+        }
+
+        // 5. Results list with native icons, multi-word highlights, weak dimming, and hover quick actions
+        let list_top = hdr_bottom + 4.0;
         let bottom_h = 44.0;
         let list_h = (h - list_top - bottom_h).max(32.0);
         let visible_rows = (list_h / ROW_HEIGHT_MAIN).floor() as usize;
         self.visible_rows = visible_rows.max(1);
+
+        let is_es = strings.info_folder == "Carpeta";
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let b_match_bg = self.brush_alpha(&t.accent, 0.25).ok();
+        let b_match_sel_bg = self.brush_alpha(&t.accent, 0.56).ok();
+        let b_badge_bg = self.brush_alpha(&t.bg_row_hover, 0.95).ok();
 
         // Smooth sliding selection highlight
         if !state.rows.is_empty() && state.selected_row < visible_rows {
@@ -797,7 +954,7 @@ impl Renderer {
             if sel_y >= list_top - 2.0 && sel_y + ROW_HEIGHT_MAIN <= list_top + list_h + 2.0 {
                 self.fill_rounded(
                     RectF { x: table_x, y: sel_y, w: table_w, h: ROW_HEIGHT_MAIN - 2.0 },
-                    8.0,
+                    6.0,
                     &b_sel,
                 );
             }
@@ -806,62 +963,195 @@ impl Renderer {
         for (i, row) in state.rows.iter().take(visible_rows).enumerate() {
             let ry = list_top + (i as f32) * ROW_HEIGHT_MAIN;
             let row_r = RectF { x: table_x, y: ry, w: table_w, h: ROW_HEIGHT_MAIN - 2.0 };
-            if i != state.selected_row && hover == HitTarget::ResultRow(i) {
-                self.fill_rounded(row_r, 8.0, &b_hov);
-            }
-
-            if let Some(sys_bmp) = self
-                .icons
-                .get_system_icon(&self.target, &row.name, row.is_dir)
-            {
-                self.draw_icon(
-                    &sys_bmp,
-                    RectF {
-                        x: row_r.x + 8.0,
-                        y: row_r.y + (row_r.h - 16.0) * 0.5,
-                        w: 16.0,
-                        h: 16.0,
-                    },
-                    1.0,
-                );
+            let row_selected = i == state.selected_row;
+            let row_hovered = hover == HitTarget::ResultRow(i);
+            if !row_selected && row_hovered {
+                self.fill_rounded(row_r, 6.0, &b_hov);
             }
 
             let full_path = join_row_path(row);
-            let mtime = meta.get(&full_path).unwrap_or_else(|| "—".to_string());
+            let fm = meta.get_meta(&full_path);
 
-            self.draw_text(
-                &row.name,
-                &self.fmt_row,
-                RectF { x: table_x + 30.0, y: row_r.y, w: col1_w - 36.0, h: row_r.h },
-                &b_txt,
-            );
-            self.draw_text(
-                &row.parent_path,
-                &self.fmt_row,
-                RectF { x: table_x + col1_w + 10.0, y: row_r.y, w: col2_w - 16.0, h: row_r.h },
-                &b_sub,
-            );
-            self.draw_text(
-                &mtime,
-                &self.fmt_row,
-                RectF { x: table_x + col1_w + col2_w + 10.0, y: row_r.y, w: col3_w - 12.0, h: row_r.h },
-                &b_sub,
-            );
+            for &(col, col_x, col_w) in &self.col_layout {
+                if col_w < 18.0 {
+                    continue;
+                }
+                match col {
+                    TableColumn::Name => {
+                        if let Some(sys_bmp) = self
+                            .icons
+                            .get_system_icon(&self.target, &row.name, row.is_dir)
+                        {
+                            self.draw_icon(
+                                &sys_bmp,
+                                RectF {
+                                    x: col_x + 8.0,
+                                    y: row_r.y + (row_r.h - 16.0) * 0.5,
+                                    w: 16.0,
+                                    h: 16.0,
+                                },
+                                1.0,
+                            );
+                        }
+                        let name_x = col_x + 30.0;
+                        let name_w = (col_w - 36.0).max(20.0);
+                        let match_br = if row_selected {
+                            b_match_sel_bg.as_ref()
+                        } else {
+                            b_match_bg.as_ref()
+                        };
+                        if let Some(b_m) = match_br {
+                            for (m0, m1) in find_query_match_ranges(&row.name, &state.query) {
+                                let x0 = name_x
+                                    + self.measure_text_width(
+                                        &row.name[..m0],
+                                        &self.fmt_row,
+                                        name_w,
+                                        row_r.h,
+                                    );
+                                let x1 = name_x
+                                    + self.measure_text_width(
+                                        &row.name[..m1],
+                                        &self.fmt_row,
+                                        name_w,
+                                        row_r.h,
+                                    );
+                                let hw = (x1 - x0).max(2.0).min((name_x + name_w) - x0);
+                                if hw > 0.0 {
+                                    let pill_r = RectF {
+                                        x: x0 - 1.0,
+                                        y: row_r.y + 6.0,
+                                        w: hw + 2.0,
+                                        h: row_r.h - 12.0,
+                                    };
+                                    self.fill_rounded(pill_r, 3.0, b_m);
+                                    if row_selected {
+                                        unsafe {
+                                            self.target.DrawLine(
+                                                D2D_POINT_2F {
+                                                    x: pill_r.x + 1.0,
+                                                    y: pill_r.y + pill_r.h,
+                                                },
+                                                D2D_POINT_2F {
+                                                    x: pill_r.x + pill_r.w - 1.0,
+                                                    y: pill_r.y + pill_r.h,
+                                                },
+                                                &b_acc,
+                                                1.5,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        self.draw_text(
+                            &row.name,
+                            &self.fmt_row,
+                            RectF { x: name_x, y: row_r.y, w: name_w, h: row_r.h },
+                            &b_txt,
+                        );
+                    }
+                    TableColumn::Location => {
+                        let loc_w = (col_w - 16.0).max(20.0);
+                        let loc_text = if self.measure_text_width(
+                            &row.parent_path,
+                            &self.fmt_row,
+                            loc_w + 60.0,
+                            row_r.h,
+                        ) > loc_w
+                        {
+                            short_parent_path(&row.parent_path, 3)
+                        } else {
+                            row.parent_path.clone()
+                        };
+                        self.draw_text(
+                            &loc_text,
+                            &self.fmt_row,
+                            RectF { x: col_x + 10.0, y: row_r.y, w: loc_w, h: row_r.h },
+                            &b_sub,
+                        );
+                    }
+                    TableColumn::Type => {
+                        let badge = file_type_badge(&row.name, row.is_dir);
+                        let bw = (self.measure_text_width(&badge, &self.fmt_badge, 46.0, 16.0) + 10.0)
+                            .clamp(28.0, (col_w - 12.0).max(28.0));
+                        let br = RectF {
+                            x: col_x + 10.0,
+                            y: row_r.y + (row_r.h - 16.0) * 0.5,
+                            w: bw,
+                            h: 16.0,
+                        };
+                        if let Some(bg) = b_badge_bg.as_ref() {
+                            self.fill_rounded(br, 4.0, bg);
+                        }
+                        self.draw_text(
+                            &badge,
+                            &self.fmt_badge,
+                            RectF { x: br.x + 5.0, y: br.y, w: br.w - 8.0, h: br.h },
+                            &b_sub,
+                        );
+                    }
+                    TableColumn::Size => {
+                        let sz_txt = if row.is_dir {
+                            "—".to_string()
+                        } else {
+                            fm.as_ref()
+                                .and_then(|m| m.size_bytes)
+                                .map(format_size)
+                                .unwrap_or_else(|| "—".to_string())
+                        };
+                        self.draw_text(
+                            &sz_txt,
+                            &self.fmt_row,
+                            RectF { x: col_x + 10.0, y: row_r.y, w: (col_w - 14.0).max(16.0), h: row_r.h },
+                            &b_sub,
+                        );
+                    }
+                    TableColumn::Modified => {
+                        let mtime = if let Some(m) = fm.as_ref() {
+                            if cfg.relative_dates {
+                                format_relative_time(m.modified_unix, now_unix, &m.modified, is_es)
+                            } else {
+                                m.modified.clone()
+                            }
+                        } else {
+                            "—".to_string()
+                        };
+                        self.draw_text(
+                            &mtime,
+                            &self.fmt_row,
+                            RectF { x: col_x + 10.0, y: row_r.y, w: (col_w - 14.0).max(16.0), h: row_r.h },
+                            &b_sub,
+                        );
+                    }
+                }
+            }
+
             self.hit_boxes.push((row_r, HitTarget::ResultRow(i)));
         }
 
-        // Interactive vertical scrollbar
+        // Minimalist variable vertical scrollbar (same style as FloatingBar: slim 4px -> 6px on hover,
+        // proportional thumb with min contraction limit 24px and NO expansion cap, hidden when all fit)
         self.scrollbar = ScrollbarMetrics::default();
         if state.total_matches > visible_rows as u64 && visible_rows > 0 {
-            let track_r = RectF { x: w - pad - 10.0, y: list_top + 2.0, w: 10.0, h: list_h - 4.0 };
-            let ratio = (visible_rows as f32 / state.total_matches as f32).clamp(0.05, 1.0);
-            let thumb_h = (track_r.h * ratio).max(28.0);
+            let track_r = RectF { x: w - pad - 10.0, y: list_top + 2.0, w: 10.0, h: (list_h - 4.0).max(24.0) };
+            let ratio = (visible_rows as f32 / state.total_matches as f32).clamp(0.0, 1.0);
+            let thumb_h = (track_r.h * ratio).clamp(24.0, track_r.h);
             let max_off = state.total_matches.saturating_sub(visible_rows as u64).max(1);
             let frac = ScrollbarMetrics::offset_to_frac(state.scroll_offset as u64, max_off);
+            let track_hover = matches!(hover, HitTarget::ScrollbarTrack | HitTarget::ScrollbarThumb);
+            let thumb_w = if track_hover { 6.0 } else { 4.0 };
+            let slim_track = RectF {
+                x: track_r.x + (track_r.w - thumb_w) * 0.5,
+                y: track_r.y,
+                w: thumb_w,
+                h: track_r.h,
+            };
             let thumb_r = RectF {
-                x: track_r.x + 1.0,
+                x: slim_track.x,
                 y: track_r.y + (track_r.h - thumb_h) * frac,
-                w: 8.0,
+                w: thumb_w,
                 h: thumb_h,
             };
             self.scrollbar = ScrollbarMetrics {
@@ -871,84 +1161,213 @@ impl Renderer {
                 thumb_h,
                 max_offset: max_off,
             };
-            let track_hover = matches!(hover, HitTarget::ScrollbarTrack | HitTarget::ScrollbarThumb);
-            self.fill_rounded(track_r, 5.0, &b_hdr);
-            self.fill_rounded(thumb_r, 4.0, if track_hover { &b_sub } else { &b_div });
+            if let Ok(b_trk) = self.brush_alpha(&t.divider, 0.35) {
+                self.fill_rounded(slim_track, thumb_w * 0.5, &b_trk);
+            }
+            if let Ok(b_th) = self.brush_alpha(&t.text_secondary, if track_hover { 0.85 } else { 0.52 }) {
+                self.fill_rounded(thumb_r, thumb_w * 0.5, &b_th);
+            }
             self.hit_boxes.push((track_r, HitTarget::ScrollbarTrack));
             self.hit_boxes.push((thumb_r, HitTarget::ScrollbarThumb));
         }
 
-        // 6. Flexible `Info bar` pill (`#434343`, height 27 px, radius 50 px) — Figma 20:136
-        let status_text = if let Some(err) = &state.status_error {
-            err.clone()
-        } else if !state.connected {
-            strings.status_disconnected.to_string()
+        // 6. Modular, interactive, customizable `Info bar` (flat segmented layout + status dot)
+        let info_h = 27.0;
+        let info_y = h - pad - info_h;
+        let max_pill_w = (w - pad * 2.0 - 30.0).max(140.0);
+        let dot_hex = if state.status_error.is_some() || !state.connected {
+            "#EF4444"
         } else if state.scanning {
-            format!(
-                "{}… {}% ({} {})",
-                strings.status_scanning,
-                state.scan_percent,
-                format_count(state.total_entries),
-                strings.status_ready
-            )
-        } else if state.has_user_selection {
-            if let Some(row) = state.rows.get(state.selected_row) {
-                let m = meta.get_meta(&join_row_path(row));
-                let kind_or_size = if row.is_dir {
-                    strings.info_folder.to_string()
-                } else if let Some(sz) = m.as_ref().and_then(|fm| fm.size_bytes) {
-                    format_size(sz)
-                } else {
-                    "—".to_string()
-                };
-                let mtime = m.map(|fm| fm.modified).unwrap_or_else(|| "—".to_string());
-                format!(
-                    "{}  •  {}  •  {}  •  {}",
-                    row.name, kind_or_size, row.parent_path, mtime
-                )
-            } else {
-                format!("{} {}", format_count(state.total_entries), strings.status_ready)
-            }
-        } else if state.query.is_empty() {
-            let base = format!("{} {}", format_count(state.total_entries), strings.status_ready);
-            if state.paused {
-                format!("{base}  •  {}", strings.status_paused)
-            } else {
-                base
-            }
+            &t.accent
+        } else if state.paused {
+            "#F59E0B"
         } else {
-            let base = format!(
-                "{} / {} {}",
-                format_count(state.total_matches),
-                format_count(state.total_entries),
-                strings.status_ready
-            );
-            if state.paused {
-                format!("{base}  •  {}", strings.status_paused)
-            } else {
-                base
-            }
+            "#22C55E"
         };
 
-        let max_pill_w = (w - pad * 2.0 - 32.0).max(120.0);
-        let text_w = self.measure_text_width(&status_text, &self.fmt_info, max_pill_w - 28.0, 27.0);
-        let info_w = (text_w + 28.0).clamp(110.0, max_pill_w);
-        let info_r = RectF { x: pad, y: h - pad - 27.0, w: info_w, h: 27.0 };
-        self.fill_rounded(info_r, 13.5, &b_info);
-        if state.scanning {
-            let prog_w = (info_r.w - 20.0) * (state.scan_percent as f32 / 100.0).clamp(0.08, 1.0);
-            self.fill_rounded(
-                RectF { x: info_r.x + 10.0, y: info_r.y + 1.0, w: prog_w, h: 2.0 },
-                1.0,
-                &b_acc,
+        let selected_row_opt = if state.has_user_selection && !copied_toast && state.status_error.is_none() && state.connected && !state.scanning {
+            state.rows.get(state.selected_row)
+        } else {
+            None
+        };
+
+        if let Some(row) = selected_row_opt {
+            let fm = meta.get_meta(&join_row_path(row));
+            let mut segs: Vec<(String, HitTarget, bool)> = Vec::with_capacity(8);
+            segs.push((row.name.clone(), HitTarget::InfoBarName, true));
+            if cfg.info_tags.file_type {
+                let tag = if row.is_dir {
+                    strings.info_folder.to_string()
+                } else {
+                    file_type_badge(&row.name, false)
+                };
+                segs.push((tag, HitTarget::InfoBarArea, false));
+            }
+            if cfg.info_tags.size && !row.is_dir {
+                if let Some(sz) = fm.as_ref().and_then(|m| m.size_bytes) {
+                    segs.push((format_size(sz), HitTarget::InfoBarArea, false));
+                }
+            }
+            if cfg.info_tags.location {
+                segs.push((
+                    short_parent_path(&row.parent_path, 3),
+                    HitTarget::InfoBarLocation,
+                    false,
+                ));
+            }
+            if cfg.info_tags.modified {
+                if let Some(m) = fm.as_ref() {
+                    let lbl = if cfg.relative_dates {
+                        format_relative_time(m.modified_unix, now_unix, &m.modified, is_es)
+                    } else {
+                        m.modified.clone()
+                    };
+                    segs.push((lbl, HitTarget::InfoBarArea, false));
+                }
+            }
+            if cfg.info_tags.created {
+                if let Some(m) = fm.as_ref() {
+                    if m.created != "—" {
+                        segs.push((
+                            format!("{}: {}", strings.info_tag_created, m.created),
+                            HitTarget::InfoBarArea,
+                            false,
+                        ));
+                    }
+                }
+            }
+            if cfg.info_tags.attrs {
+                if let Some(m) = fm.as_ref() {
+                    let a = format_attributes(m.attrs, is_es);
+                    if !a.is_empty() {
+                        segs.push((a, HitTarget::InfoBarArea, false));
+                    }
+                }
+            }
+            if cfg.info_tags.drive {
+                segs.push((format!("{}:", row.drive as char), HitTarget::InfoBarArea, false));
+            }
+
+            let mut total_w = 28.0_f32;
+            let mut widths: Vec<f32> = Vec::with_capacity(segs.len());
+            for (idx, (txt, _, _)) in segs.iter().enumerate() {
+                let sw = self.measure_text_width(txt, &self.fmt_info, 260.0, info_h);
+                widths.push(sw);
+                total_w += sw + if idx > 0 { 16.0 } else { 0.0 };
+            }
+            let info_w = total_w.clamp(120.0, max_pill_w);
+            let info_r = RectF { x: pad, y: info_y, w: info_w, h: info_h };
+            self.fill_rounded(info_r, 6.0, &b_info);
+            self.stroke_rounded(info_r, 6.0, &b_div, 0.8);
+            self.hit_boxes.push((info_r, HitTarget::InfoBarArea));
+
+            if let Ok(b_dot) = self.brush(dot_hex) {
+                self.fill_rounded(
+                    RectF { x: info_r.x + 9.0, y: info_r.y + (info_h - 6.0) * 0.5, w: 6.0, h: 6.0 },
+                    3.0,
+                    &b_dot,
+                );
+            }
+
+            let mut cx = info_r.x + 21.0;
+            let max_x = info_r.x + info_r.w - 8.0;
+            for (idx, ((txt, target, is_primary), sw)) in segs.into_iter().zip(widths).enumerate() {
+                if cx >= max_x - 16.0 {
+                    break;
+                }
+                if idx > 0 {
+                    unsafe {
+                        self.target.DrawLine(
+                            D2D_POINT_2F { x: cx, y: info_r.y + 6.0 },
+                            D2D_POINT_2F { x: cx, y: info_r.y + info_h - 6.0 },
+                            &b_div,
+                            1.0,
+                            None,
+                        );
+                    }
+                    cx += 8.0;
+                }
+                let seg_w = sw.min((max_x - cx).max(0.0));
+                let seg_r = RectF { x: cx, y: info_r.y, w: seg_w, h: info_h };
+                let is_link_hov = matches!(target, HitTarget::InfoBarName | HitTarget::InfoBarLocation)
+                    && hover == target;
+                let br = if is_link_hov {
+                    &b_acc
+                } else if is_primary {
+                    &b_txt
+                } else {
+                    &b_sub
+                };
+                self.draw_text(&txt, &self.fmt_info, seg_r, br);
+                if matches!(target, HitTarget::InfoBarName | HitTarget::InfoBarLocation) {
+                    self.hit_boxes.push((seg_r, target));
+                }
+                cx += seg_w + 8.0;
+            }
+        } else {
+            let status_text = if copied_toast {
+                strings.float_copied.to_string()
+            } else if let Some(err) = &state.status_error {
+                err.clone()
+            } else if !state.connected {
+                strings.status_disconnected.to_string()
+            } else if state.scanning {
+                format!(
+                    "{}… {}% ({} {})",
+                    strings.status_scanning,
+                    state.scan_percent,
+                    format_count(state.total_entries),
+                    strings.status_ready
+                )
+            } else if state.query.is_empty() {
+                let base = format!("{} {}", format_count(state.total_entries), strings.status_ready);
+                if state.paused {
+                    format!("{base} · {}", strings.status_paused)
+                } else {
+                    base
+                }
+            } else {
+                let base = format!(
+                    "{} {} / {}",
+                    format_count(state.total_matches),
+                    strings.info_matches,
+                    format_count(state.total_entries)
+                );
+                if state.paused {
+                    format!("{base} · {}", strings.status_paused)
+                } else {
+                    base
+                }
+            };
+
+            let text_w = self.measure_text_width(&status_text, &self.fmt_info, max_pill_w - 36.0, info_h);
+            let info_w = (text_w + 34.0).clamp(116.0, max_pill_w);
+            let info_r = RectF { x: pad, y: info_y, w: info_w, h: info_h };
+            self.fill_rounded(info_r, 6.0, &b_info);
+            self.stroke_rounded(info_r, 6.0, &b_div, 0.8);
+            if state.scanning {
+                let prog_w = (info_r.w - 4.0) * (state.scan_percent as f32 / 100.0).clamp(0.04, 1.0);
+                self.fill_rounded(
+                    RectF { x: info_r.x + 2.0, y: info_r.y + info_h - 2.5, w: prog_w, h: 2.0 },
+                    1.0,
+                    &b_acc,
+                );
+            }
+            if let Ok(b_dot) = self.brush(dot_hex) {
+                self.fill_rounded(
+                    RectF { x: info_r.x + 10.0, y: info_r.y + (info_h - 6.0) * 0.5, w: 6.0, h: 6.0 },
+                    3.0,
+                    &b_dot,
+                );
+            }
+            self.draw_text(
+                &status_text,
+                &self.fmt_info,
+                RectF { x: info_r.x + 22.0, y: info_r.y, w: info_r.w - 30.0, h: info_r.h },
+                if copied_toast { &b_acc } else { &b_txt },
             );
+            self.hit_boxes.push((info_r, HitTarget::InfoBarArea));
         }
-        self.draw_text(
-            &status_text,
-            &self.fmt_info,
-            RectF { x: info_r.x + 14.0, y: info_r.y, w: info_r.w - 28.0, h: info_r.h },
-            &b_txt,
-        );
 
         // Bottom-right diagonal resize grip (`///`)
         unsafe {
@@ -1008,6 +1427,57 @@ impl Renderer {
                 );
             }
         }
+
+        // 9. Info bar tag selector popup (anchored upward above the Info bar on right-click)
+        if state.info_menu_open {
+            self.hit_boxes
+                .push((RectF { x: 0.0, y: 0.0, w, h }, HitTarget::OverlayBackdrop));
+            let alpha = state.anim_overlay_alpha.max(0.25);
+            if let (Ok(bg_a), Ok(txt_a), Ok(hov_a), Ok(div_a)) = (
+                self.brush_alpha(&t.bg_header, alpha),
+                self.brush_alpha(&t.text_primary, alpha),
+                self.brush_alpha(&t.bg_row_hover, alpha),
+                self.brush_alpha(&t.divider, alpha),
+            ) {
+                let tags = [
+                    (0usize, cfg.info_tags.file_type, strings.info_tag_type),
+                    (1, cfg.info_tags.size, strings.info_tag_size),
+                    (2, cfg.info_tags.location, strings.info_tag_location),
+                    (3, cfg.info_tags.modified, strings.info_tag_modified),
+                    (4, cfg.info_tags.created, strings.info_tag_created),
+                    (5, cfg.info_tags.attrs, strings.info_tag_attrs),
+                    (6, cfg.info_tags.drive, strings.info_tag_drive),
+                ];
+                let pw = 210.0;
+                let item_h = 28.0;
+                let ph = tags.len() as f32 * item_h + 12.0;
+                let px = pad;
+                let py = (h - pad - 34.0 - ph).max(pad);
+                let box_r = RectF { x: px, y: py, w: pw, h: ph };
+                self.fill_rounded(box_r, 8.0, &bg_a);
+                self.stroke_rounded(box_r, 8.0, &div_a, 1.0);
+                self.hit_boxes.push((box_r, HitTarget::OverlayPanel));
+                for (row_i, (idx, on, lbl)) in tags.iter().enumerate() {
+                    let rr = RectF {
+                        x: px + 6.0,
+                        y: py + 6.0 + row_i as f32 * item_h,
+                        w: pw - 12.0,
+                        h: item_h,
+                    };
+                    if hover == HitTarget::InfoTagToggle(*idx) {
+                        self.fill_rounded(rr, 5.0, &hov_a);
+                    }
+                    let txt = format!("[{}] {}", if *on { "x" } else { " " }, lbl);
+                    self.draw_text(
+                        &txt,
+                        &self.fmt_row,
+                        RectF { x: rr.x + 8.0, w: rr.w - 12.0, ..rr },
+                        &txt_a,
+                    );
+                    self.hit_boxes.push((rr, HitTarget::InfoTagToggle(*idx)));
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1041,11 +1511,22 @@ impl Renderer {
                 s.item_hide_to_tray.into(),
                 s.item_exit.into(),
             ],
-            1 => vec![s.item_switch_floating.into(), s.item_toggle_fullscreen.into()],
+            1 => vec![
+                s.item_switch_floating.into(),
+                s.item_toggle_fullscreen.into(),
+                format!("[{}] {}", if cfg.show_col_size { "x" } else { " " }, s.item_col_size),
+                format!("[{}] {}", if cfg.show_col_type { "x" } else { " " }, s.item_col_type),
+            ],
             2 => vec![
                 s.item_filter_all.into(),
                 s.item_filter_folders.into(),
                 s.item_filter_files.into(),
+                s.item_filter_images.into(),
+                s.item_filter_docs.into(),
+                s.item_filter_media.into(),
+                s.item_filter_archives.into(),
+                s.item_filter_code.into(),
+                s.item_filter_exe.into(),
                 omit_label,
             ],
             _ => vec![s.item_settings.into(), pause_label.into()],
@@ -1097,62 +1578,277 @@ impl Renderer {
         b_txt: &ID2D1SolidColorBrush,
         b_sub: &ID2D1SolidColorBrush,
     ) {
-        let mw = 316.0;
-        let mh = 336.0;
+        let mw = 356.0;
+        let mh = 516.0;
         let mx = (anchor.x + anchor.w - mw).max(pad);
         let my = anchor.y + anchor.h + 6.0 + slide_y;
         let panel_r = RectF { x: mx, y: my, w: mw, h: mh };
-        self.fill_rounded(panel_r, 12.0, b_bg);
-        self.stroke_rounded(panel_r, 12.0, b_border, 1.2);
-        // Block any click/hover inside the popover from leaking to underlying rows
+        self.fill_rounded(panel_r, 10.0, b_bg);
+        self.stroke_rounded(panel_r, 10.0, b_border, 1.0);
         self.hit_boxes.push((panel_r, HitTarget::OverlayPanel));
 
+        let is_es = s.info_folder == "Carpeta";
         self.draw_text(
             s.settings_title,
             &self.fmt_header,
-            RectF { x: mx + 16.0, y: my + 12.0, w: mw - 32.0, h: 24.0 },
+            RectF { x: mx + 14.0, y: my + 8.0, w: mw - 28.0, h: 24.0 },
             b_txt,
         );
 
-        // Theme section
+        // 1. Curated preset grid (4 dark + 3 light)
         self.draw_text(
             s.settings_theme,
             &self.fmt_info,
-            RectF { x: mx + 16.0, y: my + 42.0, w: mw - 32.0, h: 20.0 },
+            RectF { x: mx + 14.0, y: my + 34.0, w: mw - 28.0, h: 18.0 },
             b_sub,
         );
-        let btn_w = (mw - 40.0) * 0.5;
-        for (i, (preset, label)) in [
-            (ThemePreset::DarkUnified, s.settings_theme_dark),
-            (ThemePreset::LightUnified, s.settings_theme_light),
+        let dark_presets = [
+            ThemePreset::DarkUnified,
+            ThemePreset::Obsidian,
+            ThemePreset::Midnight,
+            ThemePreset::Forest,
+        ];
+        let light_presets = [
+            ThemePreset::LightUnified,
+            ThemePreset::NordLight,
+            ThemePreset::WarmSand,
+        ];
+        let pw4 = (mw - 28.0 - 18.0) / 4.0;
+        for (i, preset) in dark_presets.iter().enumerate() {
+            let rect = RectF {
+                x: mx + 14.0 + i as f32 * (pw4 + 6.0),
+                y: my + 54.0,
+                w: pw4,
+                h: 24.0,
+            };
+            if cfg.theme_preset == *preset {
+                self.fill_rounded(rect, 5.0, b_sel);
+                self.stroke_rounded(rect, 5.0, b_acc, 1.0);
+            } else {
+                if hover == HitTarget::SettingsTheme(*preset) {
+                    self.fill_rounded(rect, 5.0, b_hov);
+                }
+                self.stroke_rounded(rect, 5.0, b_border, 0.9);
+            }
+            let (_, _, acc_hex) = preset.palette_rgb();
+            if let Ok(sw) = self.brush(acc_hex) {
+                self.fill_rounded(
+                    RectF { x: rect.x + 6.0, y: rect.y + 8.0, w: 8.0, h: 8.0 },
+                    4.0,
+                    &sw,
+                );
+            }
+            let lbl = if is_es { preset.label_es() } else { preset.label_en() };
+            self.draw_text(
+                lbl,
+                &self.fmt_badge,
+                RectF { x: rect.x + 18.0, w: rect.w - 22.0, ..rect },
+                b_txt,
+            );
+            self.hit_boxes.push((rect, HitTarget::SettingsTheme(*preset)));
+        }
+        let pw3 = (mw - 28.0 - 12.0) / 3.0;
+        for (i, preset) in light_presets.iter().enumerate() {
+            let rect = RectF {
+                x: mx + 14.0 + i as f32 * (pw3 + 6.0),
+                y: my + 84.0,
+                w: pw3,
+                h: 24.0,
+            };
+            if cfg.theme_preset == *preset {
+                self.fill_rounded(rect, 5.0, b_sel);
+                self.stroke_rounded(rect, 5.0, b_acc, 1.0);
+            } else {
+                if hover == HitTarget::SettingsTheme(*preset) {
+                    self.fill_rounded(rect, 5.0, b_hov);
+                }
+                self.stroke_rounded(rect, 5.0, b_border, 0.9);
+            }
+            let (_, _, acc_hex) = preset.palette_rgb();
+            if let Ok(sw) = self.brush(acc_hex) {
+                self.fill_rounded(
+                    RectF { x: rect.x + 8.0, y: rect.y + 8.0, w: 8.0, h: 8.0 },
+                    4.0,
+                    &sw,
+                );
+            }
+            let lbl = if is_es { preset.label_es() } else { preset.label_en() };
+            self.draw_text(
+                lbl,
+                &self.fmt_badge,
+                RectF { x: rect.x + 20.0, w: rect.w - 24.0, ..rect },
+                b_txt,
+            );
+            self.hit_boxes.push((rect, HitTarget::SettingsTheme(*preset)));
+        }
+
+        // 2. Antigravity-style custom HSV Color Picker (`Background`, `Foreground`, `Accent`)
+        let div_cp = my + 116.0;
+        unsafe {
+            self.target.DrawLine(
+                D2D_POINT_2F { x: mx + 14.0, y: div_cp },
+                D2D_POINT_2F { x: mx + mw - 14.0, y: div_cp },
+                b_border,
+                1.0,
+                None,
+            );
+        }
+        let tab_y = my + 124.0;
+        let tab_w = (mw - 28.0 - 12.0) / 3.0;
+        for (i, (tgt, lbl)) in [
+            (ColorTokenTarget::Background, "Background"),
+            (ColorTokenTarget::Foreground, "Foreground"),
+            (ColorTokenTarget::Accent, "Accent"),
         ]
         .iter()
         .enumerate()
         {
-            let rect = RectF {
-                x: mx + 16.0 + (i as f32) * (btn_w + 8.0),
-                y: my + 66.0,
-                w: btn_w,
-                h: 30.0,
+            let tr = RectF {
+                x: mx + 14.0 + i as f32 * (tab_w + 6.0),
+                y: tab_y,
+                w: tab_w,
+                h: 24.0,
             };
-            if cfg.theme_preset == *preset {
-                self.fill_rounded(rect, 8.0, b_sel);
-            } else if hover == HitTarget::SettingsTheme(*preset) {
-                self.fill_rounded(rect, 8.0, b_hov);
+            let active = self.active_color_target == *tgt;
+            if active {
+                self.fill_rounded(tr, 5.0, b_sel);
+                self.stroke_rounded(tr, 5.0, b_acc, 1.0);
+            } else {
+                if hover == HitTarget::SettingsColorTarget(*tgt) {
+                    self.fill_rounded(tr, 5.0, b_hov);
+                }
+                self.stroke_rounded(tr, 5.0, b_border, 0.9);
             }
-            self.stroke_rounded(rect, 8.0, b_border, 1.0);
-            self.draw_text(label, &self.fmt_row, RectF { x: rect.x + 10.0, ..rect }, b_txt);
-            self.hit_boxes.push((rect, HitTarget::SettingsTheme(*preset)));
+            if let Ok(sw) = self.brush(cfg.get_custom_color(*tgt)) {
+                self.fill_rounded(
+                    RectF { x: tr.x + 6.0, y: tr.y + 6.0, w: 12.0, h: 12.0 },
+                    3.0,
+                    &sw,
+                );
+                self.stroke_rounded(
+                    RectF { x: tr.x + 6.0, y: tr.y + 6.0, w: 12.0, h: 12.0 },
+                    3.0,
+                    b_border,
+                    0.8,
+                );
+            }
+            self.draw_text(
+                lbl,
+                &self.fmt_badge,
+                RectF { x: tr.x + 22.0, w: tr.w - 26.0, ..tr },
+                if active { b_txt } else { b_sub },
+            );
+            self.hit_boxes.push((tr, HitTarget::SettingsColorTarget(*tgt)));
         }
 
-        // Language section
+        let active_hex = cfg.get_custom_color(self.active_color_target);
+        let (hue, sat, val) = hex_to_hsv(active_hex);
+
+        // 2D Saturation / Value square (white top-left, hue top-right, black bottom)
+        let sv_r = RectF {
+            x: mx + 14.0,
+            y: my + 154.0,
+            w: mw - 28.0,
+            h: 88.0,
+        };
+        self.sv_rect = sv_r;
+        if let Some(bmp) = self.color_picker.sv_bitmap(&self.target, hue) {
+            self.draw_icon(&bmp, sv_r, 1.0);
+        }
+        self.stroke_rounded(sv_r, 2.0, b_border, 1.0);
+        // Handle circle inside SV square
+        let hx = sv_r.x + sat.clamp(0.0, 1.0) * sv_r.w;
+        let hy = sv_r.y + (1.0 - val.clamp(0.0, 1.0)) * sv_r.h;
+        if let Ok(b_wht) = self.brush("#FFFFFF") {
+            self.stroke_rounded(
+                RectF { x: hx - 6.0, y: hy - 6.0, w: 12.0, h: 12.0 },
+                6.0,
+                &b_wht,
+                1.8,
+            );
+        }
+        if let Ok(b_blk) = self.brush("#000000") {
+            self.stroke_rounded(
+                RectF { x: hx - 4.5, y: hy - 4.5, w: 9.0, h: 9.0 },
+                4.5,
+                &b_blk,
+                1.0,
+            );
+        }
+        self.hit_boxes.push((sv_r, HitTarget::SettingsColorSvPad));
+
+        // Horizontal Hue spectrum slider
+        let hue_r = RectF {
+            x: mx + 14.0,
+            y: my + 248.0,
+            w: mw - 28.0,
+            h: 14.0,
+        };
+        self.hue_rect = hue_r;
+        if let Some(hbmp) = self.color_picker.hue_bitmap(&self.target) {
+            self.draw_icon(&hbmp, hue_r, 1.0);
+        }
+        self.stroke_rounded(hue_r, 2.0, b_border, 1.0);
+        let hpx = hue_r.x + (hue / 360.0).clamp(0.0, 1.0) * hue_r.w;
+        if let Ok(b_wht) = self.brush("#FFFFFF") {
+            self.fill_rounded(
+                RectF { x: hpx - 3.0, y: hue_r.y - 2.0, w: 6.0, h: hue_r.h + 4.0 },
+                2.0,
+                &b_wht,
+            );
+            self.stroke_rounded(
+                RectF { x: hpx - 3.0, y: hue_r.y - 2.0, w: 6.0, h: hue_r.h + 4.0 },
+                2.0,
+                b_border,
+                1.0,
+            );
+        }
+        self.hit_boxes.push((hue_r, HitTarget::SettingsColorHueBar));
+
+        // Hex readout + Reset button
+        let hex_y = my + 268.0;
+        let hex_box = RectF { x: mx + 14.0, y: hex_y, w: 120.0, h: 24.0 };
+        self.fill_rounded(hex_box, 5.0, b_hov);
+        self.stroke_rounded(hex_box, 5.0, b_border, 0.9);
+        if let Ok(sw) = self.brush(active_hex) {
+            self.fill_rounded(
+                RectF { x: hex_box.x + 6.0, y: hex_box.y + 6.0, w: 12.0, h: 12.0 },
+                3.0,
+                &sw,
+            );
+        }
         self.draw_text(
-            s.settings_language,
+            active_hex,
             &self.fmt_info,
-            RectF { x: mx + 16.0, y: my + 106.0, w: mw - 32.0, h: 20.0 },
+            RectF { x: hex_box.x + 24.0, w: hex_box.w - 28.0, ..hex_box },
+            b_txt,
+        );
+        let r_reset = RectF { x: mx + mw - 110.0, y: hex_y, w: 96.0, h: 24.0 };
+        if hover == HitTarget::SettingsColorReset {
+            self.fill_rounded(r_reset, 5.0, b_hov);
+        }
+        self.stroke_rounded(r_reset, 5.0, b_border, 0.9);
+        self.draw_text(
+            s.settings_reset_colors,
+            &self.fmt_badge,
+            RectF { x: r_reset.x + 12.0, w: r_reset.w - 16.0, ..r_reset },
             b_sub,
         );
-        let lang_w = (mw - 48.0) / 3.0;
+        self.hit_boxes.push((r_reset, HitTarget::SettingsColorReset));
+
+        let div_mid = my + 300.0;
+        unsafe {
+            self.target.DrawLine(
+                D2D_POINT_2F { x: mx + 14.0, y: div_mid },
+                D2D_POINT_2F { x: mx + mw - 14.0, y: div_mid },
+                b_border,
+                1.0,
+                None,
+            );
+        }
+
+        // 3. Language + Compact Preferences
+        let lang_w = (mw - 28.0 - 12.0) / 3.0;
         for (i, (pref, lbl)) in [
             (LanguagePref::Auto, "Auto"),
             (LanguagePref::Es, "Español"),
@@ -1162,65 +1858,123 @@ impl Renderer {
         .enumerate()
         {
             let r = RectF {
-                x: mx + 16.0 + (i as f32) * (lang_w + 8.0),
-                y: my + 130.0,
+                x: mx + 14.0 + (i as f32) * (lang_w + 6.0),
+                y: my + 310.0,
                 w: lang_w,
-                h: 30.0,
+                h: 26.0,
             };
             if cfg.language == *pref {
-                self.fill_rounded(r, 8.0, b_sel);
-            } else if hover == HitTarget::SettingsLang(*pref) {
-                self.fill_rounded(r, 8.0, b_hov);
+                self.fill_rounded(r, 6.0, b_sel);
+                self.stroke_rounded(r, 6.0, b_acc, 1.0);
+            } else {
+                if hover == HitTarget::SettingsLang(*pref) {
+                    self.fill_rounded(r, 6.0, b_hov);
+                }
+                self.stroke_rounded(r, 6.0, b_border, 0.9);
             }
-            self.stroke_rounded(r, 8.0, b_border, 1.0);
-            self.draw_text(lbl, &self.fmt_row, RectF { x: r.x + 10.0, ..r }, b_txt);
+            self.draw_text(lbl, &self.fmt_info, RectF { x: r.x + 10.0, ..r }, b_txt);
             self.hit_boxes.push((r, HitTarget::SettingsLang(*pref)));
+        }
+
+        // Preferences row 1: relative dates & dim weak
+        let half_w = (mw - 28.0 - 8.0) * 0.5;
+        let r_rel = RectF { x: mx + 14.0, y: my + 344.0, w: half_w, h: 24.0 };
+        if hover == HitTarget::SettingsToggleRelativeDates {
+            self.fill_rounded(r_rel, 5.0, b_hov);
+        }
+        self.draw_text(
+            &format!("[{}] {}", if cfg.relative_dates { "x" } else { " " }, s.settings_relative_dates),
+            &self.fmt_info,
+            RectF { x: r_rel.x + 4.0, ..r_rel },
+            b_txt,
+        );
+        self.hit_boxes.push((r_rel, HitTarget::SettingsToggleRelativeDates));
+
+        let r_dim = RectF { x: mx + 14.0 + half_w + 8.0, y: my + 344.0, w: half_w, h: 24.0 };
+        if hover == HitTarget::SettingsToggleDimWeak {
+            self.fill_rounded(r_dim, 5.0, b_hov);
+        }
+        self.draw_text(
+            &format!("[{}] {}", if cfg.dim_weak_results { "x" } else { " " }, s.settings_dim_weak),
+            &self.fmt_info,
+            RectF { x: r_dim.x + 4.0, ..r_dim },
+            b_txt,
+        );
+        self.hit_boxes.push((r_dim, HitTarget::SettingsToggleDimWeak));
+
+        // Floating bar entrance animation selector (SpringPop vs CenterExpand)
+        let ent_y = my + 372.0;
+        for (i, (is_center, lbl)) in [
+            (false, s.settings_entrance_spring),
+            (true, s.settings_entrance_center),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = RectF {
+                x: mx + 14.0 + i as f32 * (half_w + 8.0),
+                y: ent_y,
+                w: half_w,
+                h: 24.0,
+            };
+            let active = cfg.floating_center_expand == *is_center;
+            if active {
+                self.fill_rounded(r, 5.0, b_sel);
+                self.stroke_rounded(r, 5.0, b_acc, 1.0);
+            } else {
+                if hover == HitTarget::SettingsEntrance(*is_center) {
+                    self.fill_rounded(r, 5.0, b_hov);
+                }
+                self.stroke_rounded(r, 5.0, b_border, 0.9);
+            }
+            self.draw_text(lbl, &self.fmt_badge, RectF { x: r.x + 12.0, ..r }, b_txt);
+            self.hit_boxes.push((r, HitTarget::SettingsEntrance(*is_center)));
         }
 
         // Interactive Floating Bar Hotkey capture button
         self.draw_text(
             s.settings_hotkey,
-            &self.fmt_info,
-            RectF { x: mx + 16.0, y: my + 170.0, w: mw - 32.0, h: 20.0 },
+            &self.fmt_badge,
+            RectF { x: mx + 14.0, y: my + 402.0, w: mw - 28.0, h: 16.0 },
             b_sub,
         );
-        let r_hk = RectF { x: mx + 16.0, y: my + 194.0, w: mw - 32.0, h: 32.0 };
+        let r_hk = RectF { x: mx + 14.0, y: my + 420.0, w: mw - 28.0, h: 28.0 };
         if state.capturing_hotkey {
-            self.fill_rounded(r_hk, 8.0, b_sel);
-            self.stroke_rounded(r_hk, 8.0, b_acc, 1.5);
+            self.fill_rounded(r_hk, 6.0, b_sel);
+            self.stroke_rounded(r_hk, 6.0, b_acc, 1.3);
         } else {
             if hover == HitTarget::SettingsHotkey {
-                self.fill_rounded(r_hk, 8.0, b_hov);
+                self.fill_rounded(r_hk, 6.0, b_hov);
             }
-            self.stroke_rounded(r_hk, 8.0, b_border, 1.0);
+            self.stroke_rounded(r_hk, 6.0, b_border, 0.9);
         }
         let hk_label = if state.capturing_hotkey {
             s.settings_hotkey_prompt.to_string()
         } else {
             cfg.hotkey.display_label()
         };
-        self.draw_text(&hk_label, &self.fmt_row, RectF { x: r_hk.x + 12.0, ..r_hk }, b_txt);
+        self.draw_text(&hk_label, &self.fmt_row, RectF { x: r_hk.x + 10.0, ..r_hk }, b_txt);
         self.hit_boxes.push((r_hk, HitTarget::SettingsHotkey));
 
         // Startup toggle
-        let r_start = RectF { x: mx + 16.0, y: my + 236.0, w: mw - 32.0, h: 30.0 };
+        let r_start = RectF { x: mx + 14.0, y: my + 452.0, w: mw - 28.0, h: 24.0 };
         if hover == HitTarget::SettingsToggleStartup {
-            self.fill_rounded(r_start, 6.0, b_hov);
+            self.fill_rounded(r_start, 5.0, b_hov);
         }
         let start_lbl = format!(
             "[{}] {}",
             if cfg.start_with_windows { "x" } else { " " },
             s.settings_start_windows
         );
-        self.draw_text(&start_lbl, &self.fmt_row, RectF { x: r_start.x + 6.0, ..r_start }, b_txt);
+        self.draw_text(&start_lbl, &self.fmt_info, RectF { x: r_start.x + 4.0, ..r_start }, b_txt);
         self.hit_boxes.push((r_start, HitTarget::SettingsToggleStartup));
 
         // Quick action: open floating bar + Close button
-        let r_float = RectF { x: mx + 16.0, y: my + 280.0, w: mw - 122.0, h: 32.0 };
+        let r_float = RectF { x: mx + 14.0, y: my + 480.0, w: mw - 114.0, h: 28.0 };
         if hover == HitTarget::SettingsOpenFloating {
-            self.fill_rounded(r_float, 8.0, b_hov);
+            self.fill_rounded(r_float, 6.0, b_hov);
         }
-        self.stroke_rounded(r_float, 8.0, b_border, 1.0);
+        self.stroke_rounded(r_float, 6.0, b_border, 0.9);
         self.draw_text(
             s.item_switch_floating,
             &self.fmt_info,
@@ -1229,27 +1983,32 @@ impl Renderer {
         );
         self.hit_boxes.push((r_float, HitTarget::SettingsOpenFloating));
 
-        let r_close = RectF { x: mx + mw - 98.0, y: my + 280.0, w: 82.0, h: 32.0 };
-        self.fill_rounded(r_close, 8.0, b_sel);
+        let r_close = RectF { x: mx + mw - 92.0, y: my + 480.0, w: 78.0, h: 28.0 };
+        self.fill_rounded(r_close, 6.0, b_sel);
         self.draw_text(
             s.settings_close,
-            &self.fmt_row,
+            &self.fmt_info,
             RectF { x: r_close.x + 16.0, ..r_close },
             b_txt,
         );
         self.hit_boxes.push((r_close, HitTarget::SettingsClose));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_floating_contents(
         &mut self,
         rt: &ID2D1RenderTarget,
         state: &AppState,
         cfg: &AppConfig,
         strings: &Strings,
+        meta: &MetadataCache,
+        copied_toast: bool,
         hover: HitTarget,
         card_h: f32,
+        width_frac: f32,
     ) {
-        let dark = cfg.theme_preset.is_dark();
+        self.scrollbar = ScrollbarMetrics::default();
+        let dark = cfg.is_dark();
         let t = &cfg.theme_tokens;
         let Ok(b_win) = (unsafe { rt.CreateSolidColorBrush(&color_f(&t.bg_window), None) }) else {
             return;
@@ -1321,16 +2080,33 @@ impl Renderer {
             );
         };
 
-        // Inset 0.75 DIP on all sides so the antialiased curve & stroke never clip at bitmap edges
+        // Inset 0.75 DIP on all sides so the antialiased curve & stroke never clip at bitmap edges.
+        // When `CenterExpand` is active (`width_frac < 1.0`), the pill expands symmetrically from center.
+        let eff_w = (FLOATING_W * width_frac).clamp(48.0, FLOATING_W);
+        let card_x = (FLOATING_W - eff_w) * 0.5;
         let card_r = RectF {
-            x: 0.75,
+            x: card_x + 0.75,
             y: 0.75,
-            w: FLOATING_W - 1.5,
+            w: eff_w - 1.5,
             h: card_h - 1.5,
         };
-        let rad = 22.25_f32.min(card_r.h * 0.5);
+        let rad = 22.25_f32.min(card_r.h * 0.5).min(card_r.w * 0.5);
         fill_rr(card_r, rad, &b_win);
         stroke_rr(card_r, rad, if state.focused { &b_acc } else { &b_div }, 1.2);
+        let clip_center = width_frac < 0.999;
+        if clip_center {
+            unsafe {
+                rt.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: card_r.x + 2.0,
+                        top: card_r.y,
+                        right: (card_r.x + card_r.w - 2.0).max(card_r.x + 2.0),
+                        bottom: card_r.y + card_r.h,
+                    },
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+            }
+        }
 
         if let Some(ic) = self.dc_icons.as_ref() {
             let icon_r = RectF { x: 16.0, y: 11.0, w: 24.0, h: 24.0 };
@@ -1423,80 +2199,521 @@ impl Renderer {
             self.hit_boxes.push((r_clear, HitTarget::BtnClear));
         }
 
-        if card_h > FLOATING_COMPACT_H + 16.0 {
+        if card_h > FLOATING_COMPACT_H + 10.0 {
+            let is_es = strings.info_folder == "Carpeta";
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let Ok(b_badge_bg) = (unsafe {
+                rt.CreateSolidColorBrush(&color_f_alpha(&t.bg_row_hover, 0.95), None)
+            }) else {
+                return;
+            };
+            let Ok(b_match_bg) = (unsafe {
+                rt.CreateSolidColorBrush(&color_f_alpha(&t.accent, 0.28), None)
+            }) else {
+                return;
+            };
+            let Ok(b_action_bg) = (unsafe {
+                rt.CreateSolidColorBrush(&color_f_alpha(&t.bg_header, 0.95), None)
+            }) else {
+                return;
+            };
+            let Ok(b_action_hov) = (unsafe {
+                rt.CreateSolidColorBrush(&color_f_alpha(&t.accent, 0.30), None)
+            }) else {
+                return;
+            };
+            let Ok(b_txt_dim) = (unsafe {
+                rt.CreateSolidColorBrush(&color_f_alpha(&t.text_primary, 0.68), None)
+            }) else {
+                return;
+            };
+            let Ok(b_sub_dim) = (unsafe {
+                rt.CreateSolidColorBrush(&color_f_alpha(&t.text_secondary, 0.62), None)
+            }) else {
+                return;
+            };
+
             unsafe {
                 rt.DrawLine(
-                    D2D_POINT_2F { x: 16.0, y: 48.0 },
-                    D2D_POINT_2F { x: FLOATING_W - 16.0, y: 48.0 },
+                    D2D_POINT_2F { x: 16.0, y: FLOATING_HEADER_H },
+                    D2D_POINT_2F { x: FLOATING_W - 16.0, y: FLOATING_HEADER_H },
                     &b_div,
                     1.0,
                     None,
                 );
             }
-            let list_top = 56.0;
-            let visible = ((card_h - list_top - 12.0).max(0.0) / ROW_HEIGHT_FLOAT).floor() as usize;
+
+            let list_top = FLOATING_HEADER_H + FLOATING_LIST_PAD_Y;
+            let footer_y = card_h - FLOATING_FOOTER_H;
+            let list_clip_bottom = (footer_y - 2.0).max(list_top);
+            let list_h = (list_clip_bottom - list_top).max(0.0);
+
+            unsafe {
+                rt.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: 4.0,
+                        top: FLOATING_HEADER_H + 1.0,
+                        right: FLOATING_W - 4.0,
+                        bottom: list_clip_bottom,
+                    },
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+            }
+
             if let Some(err) = &state.status_error {
                 draw_txt(
                     err,
                     &self.fmt_row,
-                    RectF { x: 18.0, y: list_top, w: FLOATING_W - 36.0, h: 28.0 },
+                    RectF {
+                        x: 20.0,
+                        y: list_top,
+                        w: FLOATING_W - 40.0,
+                        h: ROW_HEIGHT_FLOAT - 4.0,
+                    },
                     &b_sub,
                 );
             } else if !state.connected {
                 draw_txt(
                     strings.status_disconnected,
                     &self.fmt_row,
-                    RectF { x: 18.0, y: list_top, w: FLOATING_W - 36.0, h: 28.0 },
+                    RectF {
+                        x: 20.0,
+                        y: list_top,
+                        w: FLOATING_W - 40.0,
+                        h: ROW_HEIGHT_FLOAT - 4.0,
+                    },
+                    &b_sub,
+                );
+            } else if state.rows.is_empty() {
+                draw_txt(
+                    strings.float_no_results,
+                    &self.fmt_row,
+                    RectF {
+                        x: 20.0,
+                        y: list_top,
+                        w: FLOATING_W - 40.0,
+                        h: ROW_HEIGHT_FLOAT - 4.0,
+                    },
                     &b_sub,
                 );
             } else {
-                if !state.rows.is_empty() && state.selected_row < visible.min(9) {
+                let visible = ((list_h / ROW_HEIGHT_FLOAT).ceil() as usize)
+                    .min(FLOATING_MAX_ROWS)
+                    .min(state.rows.len());
+                let show_sb = state.total_matches > FLOATING_MAX_ROWS as u64;
+                let row_w = if show_sb {
+                    FLOATING_W - 30.0
+                } else {
+                    FLOATING_W - 20.0
+                };
+                self.visible_rows = FLOATING_MAX_ROWS;
+
+                if state.selected_row < FLOATING_MAX_ROWS && state.selected_row < state.rows.len() {
                     let sel_y = list_top + state.anim_sel_row * ROW_HEIGHT_FLOAT;
                     fill_rr(
-                        RectF { x: 12.0, y: sel_y, w: FLOATING_W - 24.0, h: ROW_HEIGHT_FLOAT - 2.0 },
+                        RectF {
+                            x: 10.0,
+                            y: sel_y,
+                            w: row_w,
+                            h: ROW_HEIGHT_FLOAT - 4.0,
+                        },
                         10.0,
                         &b_sel,
                     );
                 }
-                for (i, row) in state.rows.iter().take(visible.min(9)).enumerate() {
+
+                for (i, row) in state.rows.iter().take(visible).enumerate() {
                     let ry = list_top + (i as f32) * ROW_HEIGHT_FLOAT;
                     let rr = RectF {
-                        x: 12.0,
+                        x: 10.0,
                         y: ry,
-                        w: FLOATING_W - 24.0,
-                        h: ROW_HEIGHT_FLOAT - 2.0,
+                        w: row_w,
+                        h: ROW_HEIGHT_FLOAT - 4.0,
                     };
-                    if i != state.selected_row && hover == HitTarget::ResultRow(i) {
+                    let row_hovered = matches!(
+                        hover,
+                        HitTarget::ResultRow(idx)
+                            | HitTarget::RowActionReveal(idx)
+                            | HitTarget::RowActionCopy(idx)
+                            if idx == i
+                    );
+                    let row_selected = i == state.selected_row;
+                    if !row_selected && row_hovered {
                         fill_rr(rr, 10.0, &b_hov);
                     }
+
+                    // Shared relevance classification for Opción B (weak-match dimming)
+                    let rel = classify_match_relevance(
+                        &row.name,
+                        &row.parent_path,
+                        row.is_dir,
+                        &state.query,
+                    );
+                    let is_weak = !state.query.is_empty() && !row_selected && rel.is_weak();
+                    let row_txt_br = if is_weak { &b_txt_dim } else { &b_txt };
+                    let row_sub_br = if is_weak { &b_sub_dim } else { &b_sub };
+
+                    // Native system icon (18x18 centered left)
                     if let Some(ic) = self.dc_icons.as_mut() {
                         if let Some(sys_bmp) = ic.get_system_icon(rt, &row.name, row.is_dir) {
                             draw_bmp(
                                 &sys_bmp,
                                 RectF {
-                                    x: rr.x + 10.0,
-                                    y: rr.y + (rr.h - 16.0) * 0.5,
-                                    w: 16.0,
-                                    h: 16.0,
+                                    x: rr.x + 12.0,
+                                    y: rr.y + (rr.h - 18.0) * 0.5,
+                                    w: 18.0,
+                                    h: 18.0,
                                 },
-                                1.0,
+                                if is_weak { 0.68 } else { 1.0 },
                             );
+                        }
+                    }
+
+                    let full_path = join_row_path(row);
+                    let file_meta = meta.get_meta(&full_path);
+
+                    // Right column Line 1: type badge pill + size (files only)
+                    let badge = file_type_badge(&row.name, row.is_dir);
+                    let size_str = if row.is_dir {
+                        String::new()
+                    } else {
+                        file_meta
+                            .as_ref()
+                            .and_then(|fm| fm.size_bytes)
+                            .map(format_size)
+                            .unwrap_or_default()
+                    };
+
+                    let right_edge = rr.x + rr.w - 12.0;
+                    let size_w = if size_str.is_empty() {
+                        0.0
+                    } else {
+                        self.measure_text_width(&size_str, &self.fmt_row_sub, 80.0, 18.0) + 6.0
+                    };
+                    let badge_text_w =
+                        self.measure_text_width(&badge, &self.fmt_badge, 56.0, 16.0);
+                    let badge_w = (badge_text_w + 12.0).clamp(32.0, 56.0);
+                    let badge_x = right_edge - size_w - badge_w - if size_w > 0.0 { 6.0 } else { 0.0 };
+                    let badge_r = RectF {
+                        x: badge_x,
+                        y: rr.y + 5.0,
+                        w: badge_w,
+                        h: 16.0,
+                    };
+                    fill_rr(badge_r, 5.0, &b_badge_bg);
+                    draw_txt(
+                        &badge,
+                        &self.fmt_badge,
+                        RectF {
+                            x: badge_r.x + 6.0,
+                            y: badge_r.y,
+                            w: badge_r.w - 10.0,
+                            h: badge_r.h,
+                        },
+                        row_sub_br,
+                    );
+                    if size_w > 0.0 {
+                        draw_txt(
+                            &size_str,
+                            &self.fmt_row_sub,
+                            RectF {
+                                x: right_edge - size_w + 2.0,
+                                y: rr.y + 4.0,
+                                w: size_w,
+                                h: 18.0,
+                            },
+                            row_sub_br,
+                        );
+                    }
+
+                    // Left column Line 1: filename + all matched query highlights
+                    let left_x = rr.x + 38.0;
+                    let name_max_w = (badge_x - left_x - 10.0).max(80.0);
+                    for (m0, m1) in find_query_match_ranges(&row.name, &state.query) {
+                        let x0 = left_x
+                            + self.measure_text_width(
+                                &row.name[..m0],
+                                &self.fmt_row,
+                                name_max_w,
+                                20.0,
+                            );
+                        let x1 = left_x
+                            + self.measure_text_width(
+                                &row.name[..m1],
+                                &self.fmt_row,
+                                name_max_w,
+                                20.0,
+                            );
+                        let hw = (x1 - x0).max(2.0).min((left_x + name_max_w) - x0);
+                        if hw > 0.0 {
+                            let pill_r = RectF {
+                                x: x0 - 1.0,
+                                y: rr.y + 5.0,
+                                w: hw + 2.0,
+                                h: 17.0,
+                            };
+                            fill_rr(pill_r, 4.0, &b_match_bg);
+                            if row_selected {
+                                if let Ok(b_msel) = unsafe {
+                                    rt.CreateSolidColorBrush(&color_f_alpha(&t.accent, 0.42), None)
+                                } {
+                                    fill_rr(pill_r, 4.0, &b_msel);
+                                }
+                                unsafe {
+                                    rt.DrawLine(
+                                        D2D_POINT_2F {
+                                            x: pill_r.x + 1.0,
+                                            y: pill_r.y + pill_r.h,
+                                        },
+                                        D2D_POINT_2F {
+                                            x: pill_r.x + pill_r.w - 1.0,
+                                            y: pill_r.y + pill_r.h,
+                                        },
+                                        &b_acc,
+                                        1.5,
+                                        None,
+                                    );
+                                }
+                            }
                         }
                     }
                     draw_txt(
                         &row.name,
                         &self.fmt_row,
-                        RectF { x: rr.x + 34.0, y: rr.y + 2.0, w: rr.w - 46.0, h: 20.0 },
-                        &b_txt,
+                        RectF {
+                            x: left_x,
+                            y: rr.y + 3.0,
+                            w: name_max_w,
+                            h: 20.0,
+                        },
+                        row_txt_br,
                     );
-                    draw_txt(
-                        &row.parent_path,
-                        &self.fmt_row_sub,
-                        RectF { x: rr.x + 34.0, y: rr.y + 21.0, w: rr.w - 46.0, h: 16.0 },
-                        &b_sub,
-                    );
+
+                    // Register base row hit box BEFORE action buttons so buttons take priority
                     self.hit_boxes.push((rr, HitTarget::ResultRow(i)));
+
+                    // Right column Line 2: quick action pills on selected or hovered row
+                    let mut sub_max_w = (rr.x + rr.w - 12.0 - left_x).max(80.0);
+                    if row_selected || row_hovered {
+                        let copy_lbl = strings.float_action_copy;
+                        let reveal_lbl = strings.float_action_reveal;
+                        let copy_w = (self.measure_text_width(copy_lbl, &self.fmt_badge, 72.0, 16.0)
+                            + 14.0)
+                            .clamp(46.0, 74.0);
+                        let reveal_w =
+                            (self.measure_text_width(reveal_lbl, &self.fmt_badge, 72.0, 16.0)
+                                + 14.0)
+                                .clamp(50.0, 78.0);
+                        let copy_r = RectF {
+                            x: right_edge - copy_w,
+                            y: rr.y + 23.0,
+                            w: copy_w,
+                            h: 16.0,
+                        };
+                        let reveal_r = RectF {
+                            x: copy_r.x - reveal_w - 6.0,
+                            y: rr.y + 23.0,
+                            w: reveal_w,
+                            h: 16.0,
+                        };
+                        let reveal_hov = hover == HitTarget::RowActionReveal(i)
+                            || (row_selected && state.action_focus == RowActionFocus::Reveal);
+                        let copy_hov = hover == HitTarget::RowActionCopy(i)
+                            || (row_selected && state.action_focus == RowActionFocus::Copy);
+
+                        fill_rr(
+                            reveal_r,
+                            5.0,
+                            if reveal_hov { &b_action_hov } else { &b_action_bg },
+                        );
+                        stroke_rr(
+                            reveal_r,
+                            5.0,
+                            if reveal_hov { &b_acc } else { &b_div },
+                            if reveal_hov { 1.1 } else { 0.8 },
+                        );
+                        draw_txt(
+                            reveal_lbl,
+                            &self.fmt_badge,
+                            RectF {
+                                x: reveal_r.x + 7.0,
+                                y: reveal_r.y,
+                                w: reveal_r.w - 10.0,
+                                h: reveal_r.h,
+                            },
+                            if reveal_hov { &b_txt } else { &b_sub },
+                        );
+
+                        fill_rr(
+                            copy_r,
+                            5.0,
+                            if copy_hov { &b_action_hov } else { &b_action_bg },
+                        );
+                        stroke_rr(
+                            copy_r,
+                            5.0,
+                            if copy_hov { &b_acc } else { &b_div },
+                            if copy_hov { 1.1 } else { 0.8 },
+                        );
+                        draw_txt(
+                            copy_lbl,
+                            &self.fmt_badge,
+                            RectF {
+                                x: copy_r.x + 7.0,
+                                y: copy_r.y,
+                                w: copy_r.w - 10.0,
+                                h: copy_r.h,
+                            },
+                            if copy_hov { &b_txt } else { &b_sub },
+                        );
+
+                        self.hit_boxes.push((reveal_r, HitTarget::RowActionReveal(i)));
+                        self.hit_boxes.push((copy_r, HitTarget::RowActionCopy(i)));
+                        sub_max_w = (reveal_r.x - left_x - 10.0).max(60.0);
+                    }
+
+                    // Left column Line 2: smart shortened parent path + relative modified date
+                    let short_dir = short_parent_path(&row.parent_path, 3);
+                    let sub_line = if let Some(fm) = file_meta.as_ref() {
+                        let rel = format_relative_time(
+                            fm.modified_unix,
+                            now_unix,
+                            &fm.modified,
+                            is_es,
+                        );
+                        if rel.is_empty() || rel == "—" {
+                            short_dir
+                        } else {
+                            format!("{short_dir} · {rel}")
+                        }
+                    } else {
+                        short_dir
+                    };
+                    draw_txt(
+                        &sub_line,
+                        &self.fmt_row_sub,
+                        RectF {
+                            x: left_x,
+                            y: rr.y + 23.0,
+                            w: sub_max_w,
+                            h: 16.0,
+                        },
+                        row_sub_br,
+                    );
                 }
+            }
+
+            unsafe {
+                rt.PopAxisAlignedClip();
+            }
+
+            // Minimalist proportional vertical scrollbar (visible only when total_matches > 9)
+            if state.total_matches > FLOATING_MAX_ROWS as u64 && list_h > 36.0 {
+                let vis_u64 = FLOATING_MAX_ROWS as u64;
+                let track_r = RectF {
+                    x: FLOATING_W - 14.0,
+                    y: list_top + 2.0,
+                    w: 10.0,
+                    h: (list_h - 4.0).max(28.0),
+                };
+                let ratio = (vis_u64 as f32 / state.total_matches as f32).clamp(0.04, 1.0);
+                let thumb_h = (track_r.h * ratio).clamp(22.0, track_r.h);
+                let max_off = state.total_matches.saturating_sub(vis_u64).max(1);
+                let frac = ScrollbarMetrics::offset_to_frac(state.scroll_offset as u64, max_off);
+                let sb_hover =
+                    matches!(hover, HitTarget::ScrollbarTrack | HitTarget::ScrollbarThumb);
+                let thumb_w = if sb_hover { 6.0 } else { 4.0 };
+                let thumb_r = RectF {
+                    x: track_r.x + (track_r.w - thumb_w) * 0.5,
+                    y: track_r.y + (track_r.h - thumb_h) * frac,
+                    w: thumb_w,
+                    h: thumb_h,
+                };
+                self.scrollbar = ScrollbarMetrics {
+                    visible: true,
+                    track_y: track_r.y,
+                    track_h: track_r.h,
+                    thumb_h,
+                    max_offset: max_off,
+                };
+                if let Ok(b_track) =
+                    unsafe { rt.CreateSolidColorBrush(&color_f_alpha(&t.divider, 0.25), None) }
+                {
+                    let slim_track = RectF {
+                        x: track_r.x + (track_r.w - thumb_w) * 0.5,
+                        y: track_r.y,
+                        w: thumb_w,
+                        h: track_r.h,
+                    };
+                    fill_rr(slim_track, thumb_w * 0.5, &b_track);
+                }
+                let thumb_alpha = if sb_hover { 0.85 } else { 0.52 };
+                if let Ok(b_thumb) = unsafe {
+                    rt.CreateSolidColorBrush(&color_f_alpha(&t.text_secondary, thumb_alpha), None)
+                } {
+                    fill_rr(thumb_r, thumb_w * 0.5, &b_thumb);
+                }
+                self.hit_boxes.push((track_r, HitTarget::ScrollbarTrack));
+                self.hit_boxes.push((thumb_r, HitTarget::ScrollbarThumb));
+            }
+
+            // Mini help footer (fixed 26 px at bottom of card)
+            if footer_y > FLOATING_HEADER_H + 12.0 {
+                unsafe {
+                    rt.DrawLine(
+                        D2D_POINT_2F { x: 16.0, y: footer_y },
+                        D2D_POINT_2F { x: FLOATING_W - 16.0, y: footer_y },
+                        &b_div,
+                        0.8,
+                        None,
+                    );
+                }
+                let footer_r = RectF {
+                    x: 18.0,
+                    y: footer_y + 1.0,
+                    w: FLOATING_W - 36.0,
+                    h: FLOATING_FOOTER_H - 3.0,
+                };
+                let left_text = if copied_toast {
+                    strings.float_copied.to_string()
+                } else if state.total_matches == 1 {
+                    format!("1 {}", strings.float_results_singular)
+                } else {
+                    format!(
+                        "{} {}",
+                        format_count(state.total_matches),
+                        strings.float_results_plural
+                    )
+                };
+                let hint_w =
+                    self.measure_text_width(strings.float_footer_hints, &self.fmt_footer, 310.0, 20.0);
+                draw_txt(
+                    &left_text,
+                    &self.fmt_footer,
+                    RectF {
+                        w: (footer_r.w - hint_w - 12.0).max(80.0),
+                        ..footer_r
+                    },
+                    if copied_toast { &b_acc } else { &b_sub },
+                );
+                draw_txt(
+                    strings.float_footer_hints,
+                    &self.fmt_footer,
+                    RectF {
+                        x: footer_r.x + footer_r.w - hint_w,
+                        w: hint_w + 4.0,
+                        ..footer_r
+                    },
+                    &b_sub,
+                );
+            }
+        }
+        if clip_center {
+            unsafe {
+                rt.PopAxisAlignedClip();
             }
         }
     }

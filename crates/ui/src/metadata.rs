@@ -17,16 +17,36 @@ pub const WM_METADATA_READY: u32 = WM_USER + 2;
 #[derive(Clone, Debug)]
 pub struct FileMeta {
     pub modified: String,
+    pub modified_unix: Option<i64>,
+    pub created: String,
     pub size_bytes: Option<u64>,
+    pub attrs: u32,
 }
 
 impl Default for FileMeta {
     fn default() -> Self {
         Self {
             modified: "—".to_string(),
+            modified_unix: None,
+            created: "—".to_string(),
             size_bytes: None,
+            attrs: 0,
         }
     }
+}
+
+pub fn format_attributes(attrs: u32, is_es: bool) -> String {
+    let mut parts = Vec::new();
+    if (attrs & 0x01) != 0 {
+        parts.push(if is_es { "Solo lectura" } else { "Read-only" });
+    }
+    if (attrs & 0x02) != 0 {
+        parts.push(if is_es { "Oculto" } else { "Hidden" });
+    }
+    if (attrs & 0x04) != 0 {
+        parts.push(if is_es { "Sistema" } else { "System" });
+    }
+    parts.join(", ")
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -176,6 +196,13 @@ fn query_file_meta(path: &str) -> Option<FileMeta> {
             "{:04}-{:02}-{:02} {:02}:{:02}",
             local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
         );
+        let created = format_filetime(&data.ftCreationTime).unwrap_or_else(|| "—".to_string());
+        let ft_raw = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
+            | (data.ftLastWriteTime.dwLowDateTime as u64);
+        const WIN_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+        let modified_unix = ft_raw
+            .checked_sub(WIN_TO_UNIX_EPOCH_100NS)
+            .map(|d| (d / 10_000_000) as i64);
         let is_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
         let size_bytes = if is_dir {
             None
@@ -184,7 +211,25 @@ fn query_file_meta(path: &str) -> Option<FileMeta> {
         };
         Some(FileMeta {
             modified,
+            modified_unix,
+            created,
             size_bytes,
+            attrs: data.dwFileAttributes,
         })
+    }
+}
+
+fn format_filetime(ft: &windows::Win32::Foundation::FILETIME) -> Option<String> {
+    unsafe {
+        let mut utc = SYSTEMTIME::default();
+        FileTimeToSystemTime(ft, &mut utc).ok()?;
+        let mut local = SYSTEMTIME::default();
+        if SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
+            local = utc;
+        }
+        Some(format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+        ))
     }
 }

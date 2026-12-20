@@ -4,15 +4,69 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemePreset {
+    /// Industry-standard neutral dark (`#18181B` / `#F4F4F5` / `#3B82F6`).
     #[default]
     DarkUnified,
+    Obsidian,
+    Midnight,
+    Forest,
+    /// Industry-standard clean light (`#FFFFFF` / `#18181B` / `#2563EB`).
     LightUnified,
+    NordLight,
+    WarmSand,
+    Custom,
 }
 
 impl ThemePreset {
-    pub fn is_dark(self) -> bool {
-        matches!(self, ThemePreset::DarkUnified)
+    pub fn palette_rgb(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            ThemePreset::DarkUnified | ThemePreset::Custom => ("#18181B", "#F4F4F5", "#3B82F6"),
+            ThemePreset::Obsidian => ("#0F0F12", "#FAFAFA", "#6366F1"),
+            ThemePreset::Midnight => ("#0F172A", "#F1F5F9", "#38BDF8"),
+            ThemePreset::Forest => ("#111A16", "#ECFDF5", "#10B981"),
+            ThemePreset::LightUnified => ("#FFFFFF", "#18181B", "#2563EB"),
+            ThemePreset::NordLight => ("#F8FAFC", "#0F172A", "#0284C7"),
+            ThemePreset::WarmSand => ("#FAF8F5", "#292524", "#D97706"),
+        }
     }
+
+    pub fn is_dark(self) -> bool {
+        let (bg, _, _) = self.palette_rgb();
+        is_hex_dark(bg)
+    }
+
+    pub fn label_es(self) -> &'static str {
+        match self {
+            ThemePreset::DarkUnified => "Oscuro",
+            ThemePreset::Obsidian => "Obsidiana",
+            ThemePreset::Midnight => "Midnight",
+            ThemePreset::Forest => "Bosque",
+            ThemePreset::LightUnified => "Claro",
+            ThemePreset::NordLight => "Nord",
+            ThemePreset::WarmSand => "Arena",
+            ThemePreset::Custom => "Personalizado",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            ThemePreset::DarkUnified => "Dark",
+            ThemePreset::Obsidian => "Obsidian",
+            ThemePreset::Midnight => "Midnight",
+            ThemePreset::Forest => "Forest",
+            ThemePreset::LightUnified => "Light",
+            ThemePreset::NordLight => "Nord",
+            ThemePreset::WarmSand => "Sand",
+            ThemePreset::Custom => "Custom",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColorTokenTarget {
+    Background,
+    Foreground,
+    Accent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,49 +95,160 @@ impl Default for ThemeTokens {
 }
 
 impl ThemeTokens {
-    /// Exact tokens from the updated Figma `Ventana search` (node 20:126) & `Barra de búsqueda`
     pub fn dark_unified() -> Self {
-        Self {
-            bg_window: "#212121".into(),
-            bg_search_bar: "#434343".into(),
-            text_search_bar: "#FFFFFF".into(),
-            text_placeholder: "#818181".into(),
-            menu_text: "#787878".into(),
-            bg_header: "#2B2B2B".into(),
-            bg_info_bar: "#434343".into(),
-            bg_row_selected: "#FFFFFF24".into(),
-            bg_row_hover: "#FFFFFF12".into(),
-            divider: "#FFFFFF2B".into(),
-            accent: "#6EA8FE".into(),
-            text_primary: "#FFFFFF".into(),
-            text_secondary: "#A6A6A6".into(),
-            icon_tint: "#FFFFFF".into(),
-        }
+        derive_theme_tokens("#18181B", "#F4F4F5", "#3B82F6")
     }
 
     pub fn light_unified() -> Self {
-        Self {
-            bg_window: "#F5F5F7".into(),
-            bg_search_bar: "#E5E5EA".into(),
-            text_search_bar: "#1C1C1E".into(),
-            text_placeholder: "#8E8E93".into(),
-            menu_text: "#6E6E73".into(),
-            bg_header: "#EAEAEF".into(),
-            bg_info_bar: "#E5E5EA".into(),
-            bg_row_selected: "#007AFF29".into(),
-            bg_row_hover: "#0000000D".into(),
-            divider: "#00000022".into(),
-            accent: "#007AFF".into(),
-            text_primary: "#1C1C1E".into(),
-            text_secondary: "#636366".into(),
-            icon_tint: "#1C1C1E".into(),
-        }
+        derive_theme_tokens("#FFFFFF", "#18181B", "#2563EB")
     }
 
     pub fn for_preset(preset: ThemePreset) -> Self {
-        match preset {
-            ThemePreset::DarkUnified => Self::dark_unified(),
-            ThemePreset::LightUnified => Self::light_unified(),
+        let (bg, fg, acc) = preset.palette_rgb();
+        derive_theme_tokens(bg, fg, acc)
+    }
+
+    pub fn is_dark(&self) -> bool {
+        is_hex_dark(&self.bg_window)
+    }
+}
+
+/// Derives all surface, divider, hover, selection, and text tokens cleanly from
+/// the 3 master colors (`background`, `foreground`, `accent`).
+pub fn derive_theme_tokens(bg_hex: &str, fg_hex: &str, acc_hex: &str) -> ThemeTokens {
+    let (br, bg, bb, _) = parse_hex_rgba(bg_hex);
+    let (fr, fg, fb, _) = parse_hex_rgba(fg_hex);
+    let (ar, ag, ab, _) = parse_hex_rgba(acc_hex);
+    let dark = luminance(br, bg, bb) < 0.5;
+
+    let mix = |t: f32| -> String {
+        format_rgb_hex(
+            br + (fr - br) * t,
+            bg + (fg - bg) * t,
+            bb + (fb - bb) * t,
+        )
+    };
+    let with_alpha = |r: f32, g: f32, b: f32, a: f32| -> String {
+        format_rgba_hex(r, g, b, a)
+    };
+
+    ThemeTokens {
+        bg_window: format_rgb_hex(br, bg, bb),
+        bg_header: mix(if dark { 0.055 } else { 0.035 }),
+        bg_search_bar: mix(if dark { 0.085 } else { 0.055 }),
+        bg_info_bar: mix(if dark { 0.065 } else { 0.045 }),
+        text_search_bar: format_rgb_hex(fr, fg, fb),
+        text_primary: format_rgb_hex(fr, fg, fb),
+        text_secondary: mix(if dark { 0.64 } else { 0.60 }),
+        text_placeholder: mix(if dark { 0.45 } else { 0.44 }),
+        menu_text: mix(if dark { 0.62 } else { 0.58 }),
+        bg_row_hover: with_alpha(fr, fg, fb, if dark { 0.06 } else { 0.045 }),
+        bg_row_selected: with_alpha(ar, ag, ab, if dark { 0.18 } else { 0.14 }),
+        divider: with_alpha(fr, fg, fb, if dark { 0.13 } else { 0.12 }),
+        accent: format_rgb_hex(ar, ag, ab),
+        icon_tint: format_rgb_hex(fr, fg, fb),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TableColumn {
+    Name,
+    Location,
+    Type,
+    Size,
+    Modified,
+}
+
+impl TableColumn {
+    pub fn default_order() -> Vec<TableColumn> {
+        vec![
+            TableColumn::Name,
+            TableColumn::Location,
+            TableColumn::Type,
+            TableColumn::Size,
+            TableColumn::Modified,
+        ]
+    }
+
+    pub fn min_width(self) -> f32 {
+        match self {
+            TableColumn::Name => 110.0,
+            TableColumn::Location => 100.0,
+            TableColumn::Type => 50.0,
+            TableColumn::Size => 62.0,
+            TableColumn::Modified => 88.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TableColumnWidths {
+    /// Relative integer weights (scaled proportionally across visible columns; Eq-safe for config tests).
+    pub name: u32,
+    pub location: u32,
+    pub file_type: u32,
+    pub size: u32,
+    pub modified: u32,
+}
+
+impl Default for TableColumnWidths {
+    fn default() -> Self {
+        Self {
+            name: 360,
+            location: 350,
+            file_type: 75,
+            size: 105,
+            modified: 170,
+        }
+    }
+}
+
+impl TableColumnWidths {
+    pub fn get(&self, col: TableColumn) -> u32 {
+        match col {
+            TableColumn::Name => self.name.max(50),
+            TableColumn::Location => self.location.max(50),
+            TableColumn::Type => self.file_type.max(30),
+            TableColumn::Size => self.size.max(40),
+            TableColumn::Modified => self.modified.max(50),
+        }
+    }
+
+    pub fn set(&mut self, col: TableColumn, weight: u32) {
+        let v = weight.max(30);
+        match col {
+            TableColumn::Name => self.name = v,
+            TableColumn::Location => self.location = v,
+            TableColumn::Type => self.file_type = v,
+            TableColumn::Size => self.size = v,
+            TableColumn::Modified => self.modified = v,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InfoBarTags {
+    pub file_type: bool,
+    pub size: bool,
+    pub location: bool,
+    pub modified: bool,
+    pub created: bool,
+    pub attrs: bool,
+    pub drive: bool,
+}
+
+impl Default for InfoBarTags {
+    fn default() -> Self {
+        Self {
+            file_type: true,
+            size: true,
+            location: true,
+            modified: true,
+            created: false,
+            attrs: false,
+            drive: false,
         }
     }
 }
@@ -138,11 +303,22 @@ pub enum LanguagePref {
 pub struct AppConfig {
     pub theme_preset: ThemePreset,
     pub theme_tokens: ThemeTokens,
+    pub custom_bg: String,
+    pub custom_fg: String,
+    pub custom_accent: String,
     pub hotkey: HotkeyConfig,
     pub language: LanguagePref,
     pub start_with_windows: bool,
     pub omit_noisy_paths: bool,
     pub omission_patterns: Vec<String>,
+    pub show_col_size: bool,
+    pub show_col_type: bool,
+    pub column_order: Vec<TableColumn>,
+    pub col_widths: TableColumnWidths,
+    pub relative_dates: bool,
+    pub dim_weak_results: bool,
+    pub floating_center_expand: bool,
+    pub info_tags: InfoBarTags,
 }
 
 impl Default for AppConfig {
@@ -150,6 +326,9 @@ impl Default for AppConfig {
         Self {
             theme_preset: ThemePreset::DarkUnified,
             theme_tokens: ThemeTokens::dark_unified(),
+            custom_bg: "#18181B".into(),
+            custom_fg: "#F4F4F5".into(),
+            custom_accent: "#3B82F6".into(),
             hotkey: HotkeyConfig::default(),
             language: LanguagePref::Auto,
             start_with_windows: true,
@@ -162,6 +341,14 @@ impl Default for AppConfig {
                 r"\Code Cache\".into(),
                 ".tmp".into(),
             ],
+            show_col_size: true,
+            show_col_type: false,
+            column_order: TableColumn::default_order(),
+            col_widths: TableColumnWidths::default(),
+            relative_dates: true,
+            dim_weak_results: true,
+            floating_center_expand: false,
+            info_tags: InfoBarTags::default(),
         }
     }
 }
@@ -171,7 +358,7 @@ impl AppConfig {
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("RustEverything").join("config.toml")
+        base.join("NtfsFileSearch").join("config.toml")
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -198,7 +385,90 @@ impl AppConfig {
 
     pub fn apply_preset(&mut self, preset: ThemePreset) {
         self.theme_preset = preset;
-        self.theme_tokens = ThemeTokens::for_preset(preset);
+        if preset == ThemePreset::Custom {
+            self.theme_tokens =
+                derive_theme_tokens(&self.custom_bg, &self.custom_fg, &self.custom_accent);
+        } else {
+            let (bg, fg, acc) = preset.palette_rgb();
+            self.custom_bg = bg.to_string();
+            self.custom_fg = fg.to_string();
+            self.custom_accent = acc.to_string();
+            self.theme_tokens = derive_theme_tokens(bg, fg, acc);
+        }
+    }
+
+    pub fn set_custom_color(&mut self, target: ColorTokenTarget, hex: String) {
+        match target {
+            ColorTokenTarget::Background => self.custom_bg = hex,
+            ColorTokenTarget::Foreground => self.custom_fg = hex,
+            ColorTokenTarget::Accent => self.custom_accent = hex,
+        }
+        self.theme_preset = ThemePreset::Custom;
+        self.theme_tokens =
+            derive_theme_tokens(&self.custom_bg, &self.custom_fg, &self.custom_accent);
+    }
+
+    pub fn get_custom_color(&self, target: ColorTokenTarget) -> &str {
+        match target {
+            ColorTokenTarget::Background => &self.custom_bg,
+            ColorTokenTarget::Foreground => &self.custom_fg,
+            ColorTokenTarget::Accent => &self.custom_accent,
+        }
+    }
+
+    pub fn is_dark(&self) -> bool {
+        self.theme_tokens.is_dark()
+    }
+
+    /// Returns active table columns in the user's preferred order (always guaranteeing all 5 exist).
+    pub fn visible_columns(&self) -> Vec<TableColumn> {
+        let mut order: Vec<TableColumn> = Vec::with_capacity(5);
+        for &c in &self.column_order {
+            if !order.contains(&c) {
+                order.push(c);
+            }
+        }
+        for c in TableColumn::default_order() {
+            if !order.contains(&c) {
+                order.push(c);
+            }
+        }
+        order
+            .into_iter()
+            .filter(|&c| match c {
+                TableColumn::Type => self.show_col_type,
+                TableColumn::Size => self.show_col_size,
+                _ => true,
+            })
+            .collect()
+    }
+
+    /// Reorders `col` to sit at `target_visible_idx` within `visible_columns()`.
+    pub fn move_column(&mut self, col: TableColumn, target_visible_idx: usize) {
+        let mut full = Vec::with_capacity(5);
+        for &c in &self.column_order {
+            if !full.contains(&c) {
+                full.push(c);
+            }
+        }
+        for c in TableColumn::default_order() {
+            if !full.contains(&c) {
+                full.push(c);
+            }
+        }
+        let vis = self.visible_columns();
+        let clamped_vis = target_visible_idx.min(vis.len());
+        let anchor_col = vis.get(clamped_vis).copied();
+        if anchor_col == Some(col) {
+            return;
+        }
+        full.retain(|&c| c != col);
+        let insert_at = match anchor_col {
+            Some(a) => full.iter().position(|&c| c == a).unwrap_or(full.len()),
+            None => full.len(),
+        };
+        full.insert(insert_at, col);
+        self.column_order = full;
     }
 }
 
@@ -212,6 +482,73 @@ pub fn parse_hex_rgba(hex: &str) -> (f32, f32, f32, f32) {
     } else if h.len() == 8 {
         (parse_byte(0), parse_byte(2), parse_byte(4), parse_byte(6))
     } else {
-        (0.13, 0.13, 0.13, 1.0)
+        (0.094, 0.094, 0.106, 1.0)
     }
+}
+
+pub fn luminance(r: f32, g: f32, b: f32) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+pub fn is_hex_dark(hex: &str) -> bool {
+    let (r, g, b, _) = parse_hex_rgba(hex);
+    luminance(r, g, b) < 0.5
+}
+
+pub fn format_rgb_hex(r: f32, g: f32, b: f32) -> String {
+    let ri = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let gi = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let bi = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{ri:02X}{gi:02X}{bi:02X}")
+}
+
+pub fn format_rgba_hex(r: f32, g: f32, b: f32, a: f32) -> String {
+    let ri = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let gi = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let bi = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let ai = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{ri:02X}{gi:02X}{bi:02X}{ai:02X}")
+}
+
+/// Converts `(h: 0..360, s: 0..1, v: 0..1)` to `(r, g, b)` in `0..1`.
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = match h as u32 {
+        0..=59 => (c, x, 0.0),
+        60..=119 => (x, c, 0.0),
+        120..=179 => (0.0, c, x),
+        180..=239 => (0.0, x, c),
+        240..=299 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (r1 + m, g1 + m, b1 + m)
+}
+
+pub fn hsv_to_hex(h: f32, s: f32, v: f32) -> String {
+    let (r, g, b) = hsv_to_rgb(h, s, v);
+    format_rgb_hex(r, g, b)
+}
+
+/// Converts a `#RRGGBB` color to `(h: 0..360, s: 0..1, v: 0..1)`.
+pub fn hex_to_hsv(hex: &str) -> (f32, f32, f32) {
+    let (r, g, b, _) = parse_hex_rgba(hex);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d < 1e-5 {
+        0.0
+    } else if (max - r).abs() < 1e-5 {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() < 1e-5 {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    };
+    let s = if max < 1e-5 { 0.0 } else { d / max };
+    (h.rem_euclid(360.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
 }
