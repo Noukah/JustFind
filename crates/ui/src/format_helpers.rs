@@ -1,4 +1,5 @@
-/// Returns a shortened path keeping the last `max_segments` folders, or the full path if short.
+/// Returns a shortened path keeping the drive prefix (e.g. `C:\…\Trabajo\2026`)
+/// and the last `max_segments` folders, or the full path if already short.
 pub fn short_parent_path(path: &str, max_segments: usize) -> String {
     let trimmed = path.trim_end_matches(['\\', '/']);
     if trimmed.is_empty() {
@@ -11,7 +12,12 @@ pub fn short_parent_path(path: &str, max_segments: usize) -> String {
     }
     let tail_start = parts.len().saturating_sub(max_segments);
     let tail = parts[tail_start..].join(&sep.to_string());
-    format!("…{sep}{tail}")
+    let first = parts[0];
+    if first.len() == 2 && first.as_bytes()[0].is_ascii_alphabetic() && first.as_bytes()[1] == b':' {
+        format!("{first}{sep}…{sep}{tail}")
+    } else {
+        format!("…{sep}{tail}")
+    }
 }
 
 /// Returns a compact uppercase badge label for a file or folder (zero extra RAM).
@@ -118,23 +124,33 @@ pub fn find_query_match_ranges(name: &str, query: &str) -> Vec<(usize, usize)> {
         return Vec::new();
     }
     let name_chars: Vec<(usize, char)> = name.char_indices().collect();
-    let name_lower: Vec<char> = name_chars
+    let name_folded: Vec<char> = name_chars
         .iter()
-        .map(|(_, ch)| ch.to_lowercase().next().unwrap_or(*ch))
+        .map(|(_, ch)| file_index_core::text::fold_latin_char(*ch))
         .collect();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
 
     for token in query.split_whitespace() {
-        if token.is_empty() {
+        if token.is_empty()
+            || token == "|"
+            || token.starts_with('!')
+            || token.contains(':')
+            || token.contains('\\')
+            || token.contains('/')
+        {
             continue;
         }
-        let needle_chars: Vec<char> = token.to_lowercase().chars().collect();
-        if needle_chars.is_empty() || name_lower.len() < needle_chars.len() {
+        let cleaned = token.trim_matches(|c| c == '"' || c == '*' || c == '?');
+        let needle_chars: Vec<char> = cleaned
+            .chars()
+            .map(file_index_core::text::fold_latin_char)
+            .collect();
+        if needle_chars.is_empty() || name_folded.len() < needle_chars.len() {
             continue;
         }
         let mut i = 0;
-        while i <= name_lower.len() - needle_chars.len() {
-            if name_lower[i..i + needle_chars.len()] == needle_chars[..] {
+        while i <= name_folded.len() - needle_chars.len() {
+            if name_folded[i..i + needle_chars.len()] == needle_chars[..] {
                 let start = name_chars[i].0;
                 let end = if i + needle_chars.len() < name_chars.len() {
                     name_chars[i + needle_chars.len()].0

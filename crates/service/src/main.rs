@@ -10,7 +10,7 @@ use ntfs_index_service::store::{MultiVolumeStore, VolumeStore};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use windows::core::PCWSTR;
@@ -165,8 +165,9 @@ fn run_volume_worker(
     vol_info: NtfsVolumeInfo,
     data_dir: PathBuf,
     ctx: Arc<ServerContext>,
-    force_rescan: Arc<AtomicBool>,
+    rescan_epoch: Arc<AtomicU64>,
 ) {
+    let mut last_seen_epoch = rescan_epoch.load(Ordering::Acquire);
     let vol_handle = match VolumeHandle::open_read(&vol_info.device_path) {
         Ok(h) => h,
         Err(e) => {
@@ -209,9 +210,7 @@ fn run_volume_worker(
     }
 
     let do_full_scan = |j_id: u64, next_usn: i64| {
-        {
-            ctx.store.write().unwrap().scanning = true;
-        }
+        let _scan_guard = ctx.store.read().unwrap().begin_scan();
         let drive = vol_info.drive_letter;
         let ctx_ref = &ctx;
         let estimated_total = prev_estimate
@@ -248,7 +247,6 @@ fn run_volume_worker(
                 ) {
                     let mut guard = ctx.store.write().unwrap();
                     guard.upsert_volume(built);
-                    guard.scanning = false;
                     let total = guard.total_entries();
                     let gen = guard.index_gen;
                     drop(guard);
@@ -268,7 +266,6 @@ fn run_volume_worker(
                 }
             }
             Err(e) => {
-                ctx.store.write().unwrap().scanning = false;
                 ctx.broadcast(ServiceEvent::Error {
                     message: format!("Error escaneando MFT de {}: {e}", drive as char),
                 });
@@ -292,7 +289,9 @@ fn run_volume_worker(
     };
 
     while !ctx.stop.load(Ordering::Relaxed) {
-        if force_rescan.swap(false, Ordering::Relaxed) {
+        let cur_epoch = rescan_epoch.load(Ordering::Acquire);
+        if cur_epoch != last_seen_epoch {
+            last_seen_epoch = cur_epoch;
             if let Ok(j) = query_or_create_journal(&vol_info.device_path, &vol_handle) {
                 cur_journal_id = j.UsnJournalID;
                 cur_usn = j.NextUsn;
@@ -306,7 +305,7 @@ fn run_volume_worker(
             continue;
         }
 
-        match read_usn_batch(&vol_handle, cur_journal_id, cur_usn, 500) {
+        match read_usn_batch(&vol_handle, cur_journal_id, cur_usn, 1) {
             Ok(UsnReadStatus::Records { next_usn, records }) => {
                 cur_usn = next_usn;
                 if !records.is_empty() {
@@ -353,15 +352,15 @@ fn run_service_body(stop: Arc<AtomicBool>, console_mode: bool) {
     let data_dir = data_dir_path();
     let _ = std::fs::create_dir_all(&data_dir);
     let store = Arc::new(RwLock::new(MultiVolumeStore::default()));
-    let force_rescan = Arc::new(AtomicBool::new(false));
-    let rescan_flag = Arc::clone(&force_rescan);
+    let rescan_epoch = Arc::new(AtomicU64::new(0));
+    let rescan_bump = Arc::clone(&rescan_epoch);
 
     let ctx = ServerContext::new(
         Arc::clone(&store),
         Arc::clone(&stop),
         Duration::from_secs(DEFAULT_RESCAN_COOLDOWN_SECS),
         Arc::new(move || {
-            rescan_flag.store(true, Ordering::Relaxed);
+            rescan_bump.fetch_add(1, Ordering::Release);
         }),
     );
 
@@ -371,8 +370,8 @@ fn run_service_body(stop: Arc<AtomicBool>, console_mode: bool) {
     for v in volumes {
         let c = Arc::clone(&ctx);
         let d = data_dir.clone();
-        let rf = Arc::clone(&force_rescan);
-        workers.push(std::thread::spawn(move || run_volume_worker(v, d, c, rf)));
+        let re = Arc::clone(&rescan_epoch);
+        workers.push(std::thread::spawn(move || run_volume_worker(v, d, c, re)));
     }
 
     // Always apply PIPE_SDDL so standard-user desktop-search-ui can connect even when

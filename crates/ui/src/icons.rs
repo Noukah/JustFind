@@ -1,3 +1,4 @@
+use file_index_core::ipc::SortOrder;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -28,6 +29,11 @@ const MORE_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/more_2x.bgra"))
 const CLOSE_2X_DARK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/close_2x_dark.bgra"));
 const SEARCH_2X_DARK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/search_2x_dark.bgra"));
 const MORE_2X_DARK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/more_2x_dark.bgra"));
+const ARROW_UP_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/arrow_up_2x.bgra"));
+const ARROW_DOWN_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/arrow_down_2x.bgra"));
+const ARROW_UP_2X_DARK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/arrow_up_2x_dark.bgra"));
+const ARROW_DOWN_2X_DARK: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/arrow_down_2x_dark.bgra"));
 const TRAY_32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tray_32.rgba"));
 
 const MAX_CACHED_SYS_ICONS: usize = 256;
@@ -39,6 +45,10 @@ pub struct IconSet {
     close_dark: ID2D1Bitmap,
     search_dark: ID2D1Bitmap,
     more_dark: ID2D1Bitmap,
+    arrow_up_light: ID2D1Bitmap,
+    arrow_down_light: ID2D1Bitmap,
+    arrow_up_dark: ID2D1Bitmap,
+    arrow_down_dark: ID2D1Bitmap,
     sys_cache: HashMap<String, Option<ID2D1Bitmap>>,
 }
 
@@ -75,6 +85,10 @@ impl IconSet {
             close_dark: upload_bitmap(target, CLOSE_2X_DARK, 60, 60)?,
             search_dark: upload_bitmap(target, SEARCH_2X_DARK, 60, 60)?,
             more_dark: upload_bitmap(target, MORE_2X_DARK, 60, 60)?,
+            arrow_up_light: upload_bitmap(target, ARROW_UP_2X, 60, 60)?,
+            arrow_down_light: upload_bitmap(target, ARROW_DOWN_2X, 60, 60)?,
+            arrow_up_dark: upload_bitmap(target, ARROW_UP_2X_DARK, 60, 60)?,
+            arrow_down_dark: upload_bitmap(target, ARROW_DOWN_2X_DARK, 60, 60)?,
             sys_cache: HashMap::with_capacity(64),
         })
     }
@@ -89,6 +103,15 @@ impl IconSet {
 
     pub fn more(&self, dark_theme: bool) -> &ID2D1Bitmap {
         if dark_theme { &self.more_light } else { &self.more_dark }
+    }
+
+    pub fn sort_arrow(&self, order: SortOrder, dark_theme: bool) -> &ID2D1Bitmap {
+        match (order, dark_theme) {
+            (SortOrder::Asc, true) => &self.arrow_up_light,
+            (SortOrder::Asc, false) => &self.arrow_up_dark,
+            (SortOrder::Desc, true) => &self.arrow_down_light,
+            (SortOrder::Desc, false) => &self.arrow_down_dark,
+        }
     }
 
     /// Returns the native OS shell icon for a file/folder, cached by extension

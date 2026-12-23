@@ -6,6 +6,7 @@ mod metadata;
 mod pipe_client;
 mod renderer;
 mod shell_win32;
+mod vsync;
 
 use file_index_core::ipc::{ClientRequest, FilterKind, ServiceEvent, SortColumn, SortOrder};
 use desktop_search_ui::config::{
@@ -20,6 +21,7 @@ use desktop_search_ui::state::{
 use metadata::{MetadataCache, WM_METADATA_READY};
 use pipe_client::{PipeClient, PipeMsg, WM_PIPE_EVENT};
 use renderer::{default_main_size, HitTarget, Renderer};
+use vsync::{VsyncPacer, WM_VSYNC_TICK};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -43,19 +45,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowRect, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, HTBOTTOMRIGHT, HWND_BROADCAST,
-    IDC_ARROW, IDC_SIZEWE, MINMAXINFO, MSG, SC_MAXIMIZE, SC_RESTORE, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO, WM_HOTKEY,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    GetSystemMetrics, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    CS_DBLCLKS, HTBOTTOMRIGHT, HWND_BROADCAST, IDC_ARROW, IDC_SIZEWE, MINMAXINFO, MSG,
+    SC_MAXIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SM_CXSCREEN,
+    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS,
+    WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_USER, WNDCLASSW,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+    WS_POPUP,
 };
 
 const WM_TRAY_WAKE: u32 = WM_USER + 4;
-const ANIM_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
 const REFRESH_TIMER_ID: usize = 3;
 const META_TIMER_ID: usize = 4;
@@ -71,6 +75,7 @@ struct UiRuntime {
     floating_y: i32,
     hover: HitTarget,
     dragging_scrollbar: bool,
+    dragging_h_scrollbar: bool,
     dragging_col_div: Option<usize>,
     drag_col_header: Option<(TableColumn, f32)>,
     drag_col_reordering: bool,
@@ -93,6 +98,7 @@ struct UiRuntime {
     renderer: Renderer,
     pipe: PipeClient,
     meta: MetadataCache,
+    vsync: VsyncPacer,
     _tray: Option<TrayIcon>,
     tray_menu_rx: Receiver<MenuEvent>,
     tray_icon_rx: Receiver<TrayIconEvent>,
@@ -149,10 +155,12 @@ impl UiRuntime {
 
     fn start_anim_timer(&mut self) {
         self.anim_last_tick = Some(Instant::now());
-        unsafe {
-            // 10 ms (< 15.625 ms Windows tick) ensures 64 Hz instead of rounding up to 31.25 ms (32 Hz)
-            SetTimer(self.hwnd, ANIM_TIMER_ID, 10, None);
-        }
+        self.vsync.set_active(true, self.hwnd);
+    }
+
+    fn stop_anim_timer(&mut self) {
+        self.anim_last_tick = None;
+        self.vsync.set_active(false, self.hwnd);
     }
 
     fn reset_caret_blink(&mut self) {
@@ -235,21 +243,42 @@ impl UiRuntime {
         }
     }
 
-    fn sort_visible_by_modified_if_needed(&mut self) {
-        if self.state.sort_col != SortColumn::Modified {
-            return;
-        }
+    fn sort_visible_by_metadata_if_needed(&mut self) {
         let order = self.state.sort_order;
         let meta = &self.meta;
-        self.state.rows.sort_by(|a, b| {
-            let ma = meta.get(&join_row_path(a)).unwrap_or_default();
-            let mb = meta.get(&join_row_path(b)).unwrap_or_default();
-            let ord = ma.cmp(&mb);
-            match order {
-                SortOrder::Asc => ord,
-                SortOrder::Desc => ord.reverse(),
+        match self.state.sort_col {
+            SortColumn::Modified => {
+                self.state.rows.sort_by(|a, b| {
+                    let ma = meta.get(&join_row_path(a)).unwrap_or_default();
+                    let mb = meta.get(&join_row_path(b)).unwrap_or_default();
+                    let ord = ma.cmp(&mb);
+                    match order {
+                        SortOrder::Asc => ord,
+                        SortOrder::Desc => ord.reverse(),
+                    }
+                });
             }
-        });
+            SortColumn::Size => {
+                self.state.rows.sort_by(|a, b| {
+                    let sa = if a.is_dir {
+                        None
+                    } else {
+                        meta.get_meta(&join_row_path(a)).and_then(|m| m.size_bytes)
+                    };
+                    let sb = if b.is_dir {
+                        None
+                    } else {
+                        meta.get_meta(&join_row_path(b)).and_then(|m| m.size_bytes)
+                    };
+                    let ord = sa.cmp(&sb).then_with(|| a.name.cmp(&b.name));
+                    match order {
+                        SortOrder::Asc => ord,
+                        SortOrder::Desc => ord.reverse(),
+                    }
+                });
+            }
+            _ => {}
+        }
     }
 
     fn set_capturing_hotkey(&mut self, capturing: bool) {
@@ -258,10 +287,30 @@ impl UiRuntime {
         }
         self.state.capturing_hotkey = capturing;
         if capturing {
+            self.state.capturing_open_main_hotkey = false;
             shell_win32::unregister_global_hotkey(self.hwnd);
         } else {
             let _ = shell_win32::register_global_hotkey(self.hwnd, &self.config.hotkey);
         }
+        self.invalidate();
+    }
+
+    fn set_capturing_open_main_hotkey(&mut self, capturing: bool) {
+        if self.state.capturing_open_main_hotkey == capturing {
+            return;
+        }
+        if capturing && self.state.capturing_hotkey {
+            self.set_capturing_hotkey(false);
+        }
+        self.state.capturing_open_main_hotkey = capturing;
+        self.invalidate();
+    }
+
+    fn apply_new_open_main_hotkey(&mut self, new_cfg: HotkeyConfig) {
+        self.config.open_main_hotkey = new_cfg;
+        let _ = self.config.save_to(&self.config_path);
+        self.state.capturing_open_main_hotkey = false;
+        self.state.status_error = None;
         self.invalidate();
     }
 
@@ -301,13 +350,39 @@ impl UiRuntime {
         }
     }
 
+    fn capture_main_window_geometry(&mut self) {
+        unsafe {
+            if !IsWindowVisible(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
+                return;
+            }
+            let zoomed = IsZoomed(self.hwnd).as_bool();
+            let mut next = self.config.main_window.clone();
+            next.maximized = zoomed;
+            if !zoomed {
+                let mut wr = RECT::default();
+                if GetWindowRect(self.hwnd, &mut wr).is_ok() {
+                    next.x = Some(wr.left);
+                    next.y = Some(wr.top);
+                }
+                let w_dip = self.width_dip.round().max(520.0) as u32;
+                let h_dip = self.height_dip.round().max(360.0) as u32;
+                next.width_dip = Some(w_dip);
+                next.height_dip = Some(h_dip);
+            }
+            if next != self.config.main_window {
+                self.config.main_window = next;
+                let _ = self.config.save_to(&self.config_path);
+            }
+        }
+    }
+
     fn apply_action(&mut self, action: UiAction) {
         match action {
             UiAction::None => {}
             UiAction::HideWindow => unsafe {
-                let _ = KillTimer(self.hwnd, ANIM_TIMER_ID);
+                self.capture_main_window_geometry();
+                self.stop_anim_timer();
                 let _ = KillTimer(self.hwnd, CARET_TIMER_ID);
-                self.anim_last_tick = None;
                 let _ = ShowWindow(self.floating_hwnd, SW_HIDE);
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 self.renderer.release_floating_surface();
@@ -318,7 +393,19 @@ impl UiRuntime {
                 unsafe {
                     let _ = ShowWindow(self.floating_hwnd, SW_HIDE);
                 }
-                let (mw, mh) = default_main_size();
+                let (def_w, def_h) = default_main_size();
+                let mw = self
+                    .config
+                    .main_window
+                    .width_dip
+                    .map(|v| (v as f32).max(520.0))
+                    .unwrap_or(def_w);
+                let mh = self
+                    .config
+                    .main_window
+                    .height_dip
+                    .map(|v| (v as f32).max(360.0))
+                    .unwrap_or(def_h);
                 self.dpi = unsafe { GetDpiForWindow(self.hwnd) as f32 };
                 let s = self.scale();
                 let mut wr = RECT {
@@ -339,10 +426,30 @@ impl UiRuntime {
                 let outer_w = wr.right - wr.left;
                 let outer_h = wr.bottom - wr.top;
                 let (cx, cy) = unsafe {
-                    (
-                        ((GetSystemMetrics(SM_CXSCREEN) - outer_w) / 2).max(20),
-                        ((GetSystemMetrics(SM_CYSCREEN) - outer_h) / 2).max(20),
-                    )
+                    let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                    let saved_ok = match (self.config.main_window.x, self.config.main_window.y) {
+                        (Some(sx), Some(sy)) => {
+                            sx + outer_w > vx + 60
+                                && sx < vx + vw - 60
+                                && sy + 40 > vy
+                                && sy < vy + vh - 60
+                        }
+                        _ => false,
+                    };
+                    if saved_ok {
+                        (
+                            self.config.main_window.x.unwrap(),
+                            self.config.main_window.y.unwrap(),
+                        )
+                    } else {
+                        (
+                            ((GetSystemMetrics(SM_CXSCREEN) - outer_w) / 2).max(20),
+                            ((GetSystemMetrics(SM_CYSCREEN) - outer_h) / 2).max(20),
+                        )
+                    }
                 };
                 shell_win32::clear_card_region(self.hwnd);
                 shell_win32::set_window_chrome(self.hwnd, true, self.config.theme_preset.is_dark());
@@ -358,7 +465,13 @@ impl UiRuntime {
                         outer_h,
                         SWP_NOZORDER,
                     );
-                    let _ = ShowWindow(self.hwnd, SW_SHOW);
+                    if self.config.main_window.maximized {
+                        self.state.maximized = true;
+                        let _ = ShowWindow(self.hwnd, SW_SHOWMAXIMIZED);
+                    } else {
+                        self.state.maximized = false;
+                        let _ = ShowWindow(self.hwnd, SW_SHOW);
+                    }
                     let _ = SetForegroundWindow(self.hwnd);
                 }
                 self.sync_client_size();
@@ -370,6 +483,7 @@ impl UiRuntime {
             }
             UiAction::ShowFloatingBar { focus } => {
                 self.suppress_focus_loss = true;
+                self.capture_main_window_geometry();
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
@@ -457,15 +571,18 @@ impl UiRuntime {
                     } => {
                         self.state.total_entries = total_entries;
                         self.state.scanning = scanning;
+                        if !scanning {
+                            self.state.scanning_drives_mask = 0;
+                        }
                         self.state.paused = paused;
                         self.state.index_gen = index_gen;
                     }
                     ServiceEvent::ScanProgress {
-                        percent, entries, ..
+                        drive,
+                        percent,
+                        entries,
                     } => {
-                        self.state.scanning = percent < 100;
-                        self.state.scan_percent = percent;
-                        self.state.total_entries = entries;
+                        self.state.on_scan_progress(drive, percent, entries);
                     }
                     ServiceEvent::IndexChanged {
                         total_entries,
@@ -487,8 +604,13 @@ impl UiRuntime {
                         if gen_id == self.state.query_gen {
                             self.state.total_matches = total_matches;
                             self.state.rows = rows;
+                            let vis = self.renderer.visible_rows.max(1) as u64;
+                            let max_off = total_matches.saturating_sub(vis).min(u32::MAX as u64) as u32;
+                            if self.state.scroll_offset > max_off {
+                                self.state.scroll_offset = max_off;
+                            }
                             self.schedule_visible_metadata();
-                            self.sort_visible_by_modified_if_needed();
+                            self.sort_visible_by_metadata_if_needed();
                             if self.state.selected_row >= self.state.rows.len() {
                                 self.state.selected_row = 0;
                             }
@@ -534,7 +656,10 @@ impl UiRuntime {
                         self.state.mode = WindowMode::Hidden;
                         self.apply_action(UiAction::HideWindow);
                     }
-                    (0, 3) => unsafe { PostQuitMessage(0) },
+                    (0, 3) => {
+                        self.capture_main_window_geometry();
+                        unsafe { PostQuitMessage(0) }
+                    }
                     (1, 0) => {
                         let act = self.state.on_global_hotkey();
                         self.apply_action(act);
@@ -616,12 +741,20 @@ impl UiRuntime {
                 }
                 self.scroll_to_dip_y(dip_y);
             }
+            HitTarget::HScrollbarTrack | HitTarget::HScrollbarThumb => {
+                self.dragging_h_scrollbar = true;
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.h_scroll_to_dip_x(dip_x);
+            }
             HitTarget::OverlayPanel => {}
             HitTarget::OverlayBackdrop => {
                 self.state.open_menu = None;
                 self.state.settings_open = false;
                 self.state.info_menu_open = false;
                 self.set_capturing_hotkey(false);
+                self.set_capturing_open_main_hotkey(false);
                 self.invalidate();
             }
             HitTarget::InfoBarName => {
@@ -767,6 +900,10 @@ impl UiRuntime {
                 let next = !self.state.capturing_hotkey;
                 self.set_capturing_hotkey(next);
             }
+            HitTarget::SettingsOpenMainHotkey => {
+                let next = !self.state.capturing_open_main_hotkey;
+                self.set_capturing_open_main_hotkey(next);
+            }
             HitTarget::SettingsToggleStartup => {
                 self.config.start_with_windows = !self.config.start_with_windows;
                 shell_win32::sync_start_with_windows(self.config.start_with_windows);
@@ -782,6 +919,7 @@ impl UiRuntime {
             HitTarget::SettingsClose => {
                 self.state.settings_open = false;
                 self.set_capturing_hotkey(false);
+                self.set_capturing_open_main_hotkey(false);
                 self.invalidate();
             }
             _ => {
@@ -829,24 +967,13 @@ impl UiRuntime {
     }
 
     fn resize_col_divider(&mut self, div_idx: usize, dip_x: f32) {
-        if div_idx + 1 >= self.renderer.col_layout.len() {
+        if div_idx >= self.renderer.col_layout.len() {
             return;
         }
-        let (left_col, left_x, left_w) = self.renderer.col_layout[div_idx];
-        let (right_col, _, right_w) = self.renderer.col_layout[div_idx + 1];
-        let pair_w = left_w + right_w;
+        let (left_col, left_x, _) = self.renderer.col_layout[div_idx];
         let min_l = left_col.min_width();
-        let min_r = right_col.min_width();
-        if pair_w <= min_l + min_r {
-            return;
-        }
-        let new_left_w = (dip_x - left_x).clamp(min_l, pair_w - min_r);
-        let pair_weight =
-            (self.config.col_widths.get(left_col) + self.config.col_widths.get(right_col)) as f32;
-        let new_l_wt = ((pair_weight * (new_left_w / pair_w)).round() as u32).max(30);
-        let new_r_wt = ((pair_weight - new_l_wt as f32).round() as u32).max(30);
-        self.config.col_widths.set(left_col, new_l_wt);
-        self.config.col_widths.set(right_col, new_r_wt);
+        let new_left_w = (dip_x - left_x).clamp(min_l, 1200.0).round() as u32;
+        self.config.col_widths.set(left_col, new_left_w);
         self.invalidate();
     }
 
@@ -876,6 +1003,21 @@ impl UiRuntime {
         if new_offset != self.state.scroll_offset {
             self.state.scroll_offset = new_offset;
             self.request_scroll_query();
+        }
+    }
+
+    fn h_scroll_to_dip_x(&mut self, dip_x: f32) {
+        let hsb = self.renderer.h_scrollbar;
+        if !hsb.visible || hsb.track_w <= hsb.thumb_w {
+            return;
+        }
+        let usable = (hsb.track_w - hsb.thumb_w).max(1.0);
+        let rel = (dip_x - hsb.track_x - hsb.thumb_w * 0.5).clamp(0.0, usable);
+        let frac = rel / usable;
+        let next = hsb.frac_to_offset(frac);
+        if (next - self.state.h_scroll_offset).abs() > 0.25 {
+            self.state.h_scroll_offset = next;
+            self.invalidate();
         }
     }
 
@@ -1112,6 +1254,12 @@ impl UiRuntime {
                     self.toggle_maximize();
                 }
             }
+            C::OpenInMain => {
+                if self.state.mode == WindowMode::FloatingBar {
+                    let act = self.state.on_open_main_window();
+                    self.apply_action(act);
+                }
+            }
             C::Escape => {
                 let act = self.state.on_escape();
                 self.apply_action(act);
@@ -1212,8 +1360,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             RUNTIME.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
-                        if hwnd != rt.hwnd {
+                        if hwnd != rt.hwnd || wparam.0 == SIZE_MINIMIZED as usize {
                             return;
+                        }
+                        if wparam.0 == SIZE_MAXIMIZED as usize {
+                            rt.state.maximized = true;
+                        } else if wparam.0 == SIZE_RESTORED as usize {
+                            rt.state.maximized = false;
                         }
                         let mut rc = RECT::default();
                         if GetClientRect(hwnd, &mut rc).is_ok() {
@@ -1224,6 +1377,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             rt.width_dip = pw as f32 / s;
                             rt.height_dip = ph as f32 / s;
                             rt.renderer.resize(pw, ph, rt.dpi);
+                            let content_w: f32 = rt
+                                .config
+                                .visible_columns()
+                                .iter()
+                                .map(|&c| (rt.config.col_widths.get(c) as f32).max(c.min_width()))
+                                .sum();
+                            let table_w = (rt.width_dip.max(460.0) - 46.0).max(300.0);
+                            let max_h = (content_w - table_w).max(0.0);
+                            rt.state.h_scroll_offset = rt.state.h_scroll_offset.clamp(0.0, max_h);
                             rt.invalidate();
                         }
                     }
@@ -1317,22 +1479,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             let _ = KillTimer(hwnd, COPY_TOAST_TIMER_ID);
                             rt.copy_toast_until = None;
                             rt.invalidate();
-                        } else if timer_id == ANIM_TIMER_ID {
-                            let now = Instant::now();
-                            let dt_ms = rt
-                                .anim_last_tick
-                                .map(|prev| {
-                                    (now.saturating_duration_since(prev).as_secs_f32() * 1000.0)
-                                        .clamp(1.0, 50.0)
-                                })
-                                .unwrap_or(16.0);
-                            rt.anim_last_tick = Some(now);
-                            let animating = rt.state.tick_animation(dt_ms);
-                            rt.invalidate();
-                            if !animating {
-                                rt.anim_last_tick = None;
-                                let _ = KillTimer(hwnd, ANIM_TIMER_ID);
-                            }
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_VSYNC_TICK => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        rt.vsync.ack_tick();
+                        let now = Instant::now();
+                        let dt_ms = rt
+                            .anim_last_tick
+                            .map(|prev| {
+                                (now.saturating_duration_since(prev).as_secs_f32() * 1000.0)
+                                    .clamp(1.0, 50.0)
+                            })
+                            .unwrap_or(16.0);
+                        rt.anim_last_tick = Some(now);
+                        let animating = rt.state.tick_animation(dt_ms);
+                        rt.invalidate();
+                        if !animating {
+                            rt.stop_anim_timer();
                         }
                     }
                 }
@@ -1351,7 +1521,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             RUNTIME.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
-                        rt.sort_visible_by_modified_if_needed();
+                        rt.sort_visible_by_metadata_if_needed();
                         rt.invalidate();
                     }
                 }
@@ -1401,6 +1571,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             });
             if should_quit {
+                RUNTIME.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(rt) = guard.as_mut() {
+                            rt.capture_main_window_geometry();
+                        }
+                    }
+                });
                 shell_win32::unregister_global_hotkey(hwnd);
                 PostQuitMessage(0);
             }
@@ -1466,6 +1643,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             return;
                         }
 
+                        if rt.state.capturing_open_main_hotkey {
+                            handled = true;
+                            if vk == VK_ESCAPE.0 {
+                                rt.set_capturing_open_main_hotkey(false);
+                            } else if let Some(key_name) = shell_win32::vk_to_key_name(vk) {
+                                if alt || ctrl || shift {
+                                    rt.apply_new_open_main_hotkey(HotkeyConfig {
+                                        alt,
+                                        ctrl,
+                                        shift,
+                                        key: key_name,
+                                    });
+                                }
+                            }
+                            return;
+                        }
+
+                        // Custom `open_main_hotkey` check while in FloatingBar (supports Alt/Ctrl/Shift combos)
+                        if rt.state.mode == WindowMode::FloatingBar {
+                            if let Some(key_name) = shell_win32::vk_to_key_name(vk) {
+                                let target_hk = &rt.config.open_main_hotkey;
+                                if ctrl == target_hk.ctrl
+                                    && alt == target_hk.alt
+                                    && shift == target_hk.shift
+                                    && key_name.eq_ignore_ascii_case(&target_hk.key)
+                                {
+                                    handled = true;
+                                    ctx_menu_path =
+                                        rt.execute_shortcut(hwnd, ShortcutCommand::OpenInMain);
+                                    return;
+                                }
+                            }
+                        }
+
                         if msg == WM_SYSKEYDOWN {
                             return;
                         }
@@ -1477,6 +1688,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 shift,
                             };
                             if let Some(cmd) = resolve_shortcut(ev) {
+                                // Skip default hardcoded OpenInMain so a rebound custom hotkey takes full ownership
+                                if cmd == ShortcutCommand::OpenInMain {
+                                    return;
+                                }
                                 handled = true;
                                 ctx_menu_path = rt.execute_shortcut(hwnd, cmd);
                             }
@@ -1506,7 +1721,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             RUNTIME.with(|cell| {
                 if let Ok(guard) = cell.try_borrow() {
                     if let Some(rt) = guard.as_ref() {
-                        swallow = rt.state.capturing_hotkey;
+                        swallow = rt.state.capturing_hotkey || rt.state.capturing_open_main_hotkey;
                     }
                 }
             });
@@ -1524,7 +1739,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         RUNTIME.with(|cell| {
                             if let Ok(mut guard) = cell.try_borrow_mut() {
                                 if let Some(rt) = guard.as_mut() {
-                                    if rt.state.capturing_hotkey {
+                                    if rt.state.capturing_hotkey
+                                        || rt.state.capturing_open_main_hotkey
+                                    {
                                         return;
                                     }
                                     let mut buf = [0u8; 4];
@@ -1547,6 +1764,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let dip_y = hiword_i16(lparam) / s;
                         if rt.dragging_scrollbar {
                             rt.scroll_to_dip_y(dip_y);
+                        } else if rt.dragging_h_scrollbar {
+                            rt.h_scroll_to_dip_x(dip_x);
                         } else if rt.dragging_sv_pad {
                             rt.apply_sv_pick(dip_x, dip_y);
                         } else if rt.dragging_hue_bar {
@@ -1592,6 +1811,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
                         if rt.dragging_scrollbar
+                            || rt.dragging_h_scrollbar
                             || rt.dragging_col_div.is_some()
                             || rt.drag_col_header.is_some()
                             || rt.dragging_sv_pad
@@ -1605,6 +1825,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             let drop_slot = rt.renderer.drag_col_drop_slot.take();
 
                             rt.dragging_scrollbar = false;
+                            rt.dragging_h_scrollbar = false;
                             rt.dragging_col_div = None;
                             rt.drag_col_reordering = false;
                             rt.dragging_sv_pad = false;
@@ -1618,19 +1839,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                         let _ = rt.config.save_to(&rt.config_path);
                                     }
                                 } else {
-                                    let sort_col = match col {
-                                        TableColumn::Name => Some(SortColumn::Name),
-                                        TableColumn::Location => Some(SortColumn::Location),
-                                        TableColumn::Modified => Some(SortColumn::Modified),
-                                        TableColumn::Type | TableColumn::Size => None,
-                                    };
-                                    if let Some(sc) = sort_col {
-                                        let act = rt.state.toggle_sort(sc);
-                                        if sc == SortColumn::Modified {
-                                            rt.sort_visible_by_modified_if_needed();
-                                        } else {
-                                            rt.apply_action(act);
-                                        }
+                                    let sc = col.sort_column();
+                                    let act = rt.state.toggle_sort(sc);
+                                    if matches!(sc, SortColumn::Size | SortColumn::Modified) {
+                                        rt.sort_visible_by_metadata_if_needed();
+                                    } else {
+                                        rt.apply_action(act);
                                     }
                                 }
                                 rt.invalidate();
@@ -1718,6 +1932,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         if rt.state.open_menu.is_some() || rt.state.settings_open {
                             return;
                         }
+                        let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                        if shift && rt.state.mode == WindowMode::MainWindow && rt.renderer.h_scrollbar.visible {
+                            let step = -(delta as f32) * 0.45;
+                            let next = (rt.state.h_scroll_offset + step)
+                                .clamp(0.0, rt.renderer.h_scrollbar.max_offset);
+                            if (next - rt.state.h_scroll_offset).abs() > 0.25 {
+                                rt.state.h_scroll_offset = next;
+                                rt.invalidate();
+                            }
+                            return;
+                        }
                         if (rt.wheel_accum > 0 && delta < 0) || (rt.wheel_accum < 0 && delta > 0) {
                             rt.wheel_accum = 0;
                         }
@@ -1757,6 +1982,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DESTROY => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        rt.capture_main_window_geometry();
+                        rt.vsync.shutdown();
+                    }
+                }
+            });
             shell_win32::unregister_global_hotkey(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
@@ -1898,6 +2131,7 @@ fn main() -> windows::core::Result<()> {
             floating_y: 0,
             hover: HitTarget::None,
             dragging_scrollbar: false,
+            dragging_h_scrollbar: false,
             dragging_col_div: None,
             drag_col_header: None,
             drag_col_reordering: false,
@@ -1920,6 +2154,7 @@ fn main() -> windows::core::Result<()> {
             renderer,
             pipe,
             meta,
+            vsync: VsyncPacer::new(),
             _tray: tray,
             tray_menu_rx,
             tray_icon_rx,

@@ -1,8 +1,8 @@
 use crate::color_picker::ColorPickerCache;
 use crate::icons::IconSet;
 use crate::metadata::{format_attributes, format_size, MetadataCache};
-use file_index_core::ipc::{SortColumn, SortOrder};
-use file_index_core::relevance::classify_match_relevance;
+use file_index_core::ipc::FilterKind;
+use file_index_core::query::Query;
 use desktop_search_ui::config::{
     hex_to_hsv, parse_hex_rgba, AppConfig, ColorTokenTarget, LanguagePref, TableColumn,
     ThemePreset,
@@ -86,6 +86,8 @@ pub enum HitTarget {
     RowActionCopy(usize),
     ScrollbarTrack,
     ScrollbarThumb,
+    HScrollbarTrack,
+    HScrollbarThumb,
     ResizeGrip,
     OverlayBackdrop,
     OverlayPanel,
@@ -99,6 +101,7 @@ pub enum HitTarget {
     SettingsEntrance(bool),
     SettingsLang(LanguagePref),
     SettingsHotkey,
+    SettingsOpenMainHotkey,
     SettingsToggleStartup,
     SettingsOpenFloating,
     SettingsClose,
@@ -147,6 +150,24 @@ impl ScrollbarMetrics {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HScrollbarMetrics {
+    pub visible: bool,
+    pub track_x: f32,
+    pub track_w: f32,
+    pub thumb_w: f32,
+    pub max_offset: f32,
+}
+
+impl HScrollbarMetrics {
+    pub fn frac_to_offset(&self, frac: f32) -> f32 {
+        if self.max_offset <= 0.0 {
+            return 0.0;
+        }
+        frac.clamp(0.0, 1.0) * self.max_offset
+    }
+}
+
 struct LayeredSurface {
     mem_dc: HDC,
     dib: HBITMAP,
@@ -184,6 +205,7 @@ pub struct Renderer {
     fmt_footer: IDWriteTextFormat,
     pub hit_boxes: Vec<(RectF, HitTarget)>,
     pub scrollbar: ScrollbarMetrics,
+    pub h_scrollbar: HScrollbarMetrics,
     pub visible_rows: usize,
     pub table_x: f32,
     pub table_w: f32,
@@ -295,6 +317,7 @@ impl Renderer {
                 layered_surface: None,
                 hit_boxes: Vec::with_capacity(64),
                 scrollbar: ScrollbarMetrics::default(),
+                h_scrollbar: HScrollbarMetrics::default(),
                 visible_rows: 14,
                 table_x: 16.0,
                 table_w: 785.0,
@@ -824,65 +847,77 @@ impl Renderer {
         self.table_w = table_w;
 
         let vis_cols = cfg.visible_columns();
-        let total_weight: f32 = vis_cols.iter().map(|&c| cfg.col_widths.get(c) as f32).sum::<f32>().max(1.0);
-        let mut widths: Vec<f32> = vis_cols
+        // Fixed column widths in DIPs: resizing the window never scales or squishes user columns.
+        let widths: Vec<f32> = vis_cols
             .iter()
-            .map(|&c| (table_w * (cfg.col_widths.get(c) as f32 / total_weight)).max(c.min_width()))
+            .map(|&c| (cfg.col_widths.get(c) as f32).max(c.min_width()))
             .collect();
-        // Normalize sum to table_w smoothly while respecting minimum widths
-        let sum_w: f32 = widths.iter().sum();
-        if sum_w > 0.0 && (sum_w - table_w).abs() > 0.5 {
-            let scale = table_w / sum_w;
-            for (cw, &c) in widths.iter_mut().zip(vis_cols.iter()) {
-                *cw = (*cw * scale).max(c.min_width().min(table_w / vis_cols.len() as f32));
-            }
-            let residual = table_w - widths.iter().sum::<f32>();
-            if let Some(last) = widths.last_mut() {
-                *last = (*last + residual).max(40.0);
-            }
-        }
 
         self.col_layout.clear();
-        let mut cx_col = table_x;
+        let content_w: f32 = widths.iter().sum();
+        let max_h_scroll = (content_w - table_w).max(0.0);
+        let h_scroll_needed = max_h_scroll > 0.5;
+        let h_scroll = state.h_scroll_offset.clamp(0.0, max_h_scroll);
+        let mut cx_col = table_x - h_scroll;
         for (&col, &cw) in vis_cols.iter().zip(widths.iter()) {
             self.col_layout.push((col, cx_col, cw));
             cx_col += cw;
         }
+        let table_right = table_x + table_w;
 
-        let sort_suffix = |col: SortColumn| -> &'static str {
-            if state.sort_col == col {
-                match state.sort_order {
-                    SortOrder::Asc => " ▲",
-                    SortOrder::Desc => " ▼",
-                }
-            } else {
-                ""
-            }
-        };
-
+        // Clip headers to table bounds so fixed-width columns never bleed into the scrollbar area
+        unsafe {
+            self.target.PushAxisAlignedClip(
+                &RectF { x: table_x, y: hdr_y, w: table_w, h: hdr_h }.to_d2d(),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
         // Draw every visible column header uniformly (NO dimmed hover box; text lifts to full primary contrast)
         for &(col, col_x, col_w) in &self.col_layout {
-            let rect = RectF { x: col_x + 2.0, y: hdr_y + 1.0, w: (col_w - 4.0).max(20.0), h: hdr_h - 2.0 };
-            let (label, sort_col_opt) = match col {
-                TableColumn::Name => (strings.col_name, Some(SortColumn::Name)),
-                TableColumn::Location => (strings.col_location, Some(SortColumn::Location)),
-                TableColumn::Type => (strings.col_type, None),
-                TableColumn::Size => (strings.col_size, None),
-                TableColumn::Modified => (strings.col_modified, Some(SortColumn::Modified)),
+            if col_x + col_w <= table_x || col_x >= table_right {
+                continue;
+            }
+            let vis_left = col_x.max(table_x);
+            let vis_right = (col_x + col_w).min(table_right);
+            let vis_w = (vis_right - vis_left).max(0.0);
+            let rect = RectF { x: vis_left + 2.0, y: hdr_y + 1.0, w: (vis_w - 4.0).max(0.0), h: hdr_h - 2.0 };
+            let label = match col {
+                TableColumn::Name => strings.col_name,
+                TableColumn::Location => strings.col_location,
+                TableColumn::Type => strings.col_type,
+                TableColumn::Size => strings.col_size,
+                TableColumn::Modified => strings.col_modified,
             };
+            let is_sorted = state.sort_col == col.sort_column();
             let is_hov = hover == HitTarget::ColHeader(col);
-            let txt = match sort_col_opt {
-                Some(sc) => format!("{label}{}", sort_suffix(sc)),
-                None => label.to_string(),
-            };
             let txt_x = if col == TableColumn::Name { col_x + 8.0 } else { col_x + 10.0 };
+            let arrow_reserve = if is_sorted { 20.0 } else { 0.0 };
+            let text_max_w = (col_w - 14.0 - arrow_reserve).max(16.0);
             self.draw_text(
-                &txt,
+                label,
                 &self.fmt_header,
-                RectF { x: txt_x, y: hdr_y, w: (col_w - 14.0).max(16.0), h: hdr_h },
-                if is_hov { &b_txt } else { &b_sub },
+                RectF { x: txt_x, y: hdr_y, w: text_max_w, h: hdr_h },
+                if is_hov || is_sorted { &b_txt } else { &b_sub },
             );
-            self.hit_boxes.push((rect, HitTarget::ColHeader(col)));
+            if is_sorted {
+                let lw = self.measure_text_width(label, &self.fmt_header, text_max_w, hdr_h);
+                let arrow_sz = 14.0;
+                let arrow_x = (txt_x + lw + 4.0).min(col_x + col_w - arrow_sz - 4.0);
+                if arrow_x >= col_x + 4.0 {
+                    let arrow_y = hdr_y + (hdr_h - arrow_sz) * 0.5;
+                    self.draw_icon(
+                        self.icons.sort_arrow(state.sort_order, dark),
+                        RectF { x: arrow_x, y: arrow_y, w: arrow_sz, h: arrow_sz },
+                        0.92,
+                    );
+                }
+            }
+            if vis_w >= 20.0 {
+                self.hit_boxes.push((rect, HitTarget::ColHeader(col)));
+            }
+        }
+        unsafe {
+            self.target.PopAxisAlignedClip();
         }
 
         // Bottom hairline rule closing the flat table header
@@ -900,6 +935,9 @@ impl Renderer {
         for div_idx in 0..self.col_layout.len().saturating_sub(1) {
             let (_, col_x, col_w) = self.col_layout[div_idx];
             let dx = col_x + col_w;
+            if dx <= table_x + 1.0 || dx >= table_right - 1.0 {
+                continue;
+            }
             let r_d = RectF { x: dx - 5.0, y: hdr_y, w: 10.0, h: hdr_h };
             let active = hover == HitTarget::ColDivider(div_idx);
             unsafe {
@@ -934,9 +972,19 @@ impl Renderer {
 
         // 5. Results list with native icons, multi-word highlights, weak dimming, and hover quick actions
         let list_top = hdr_bottom + 4.0;
-        let bottom_h = 44.0;
+        let info_h = 27.0;
+        let h_bar_h = 10.0;
+        let h_bar_bottom_pad = 4.0;
+        let h_bar_gap = 6.0;
+        let info_y = if h_scroll_needed {
+            h - h_bar_bottom_pad - h_bar_h - h_bar_gap - info_h
+        } else {
+            h - pad - info_h
+        };
+        let bottom_h = (h - info_y) + 6.0;
         let list_h = (h - list_top - bottom_h).max(32.0);
         let visible_rows = (list_h / ROW_HEIGHT_MAIN).floor() as usize;
+        let draw_rows = (list_h / ROW_HEIGHT_MAIN).ceil() as usize;
         self.visible_rows = visible_rows.max(1);
 
         let is_es = strings.info_folder == "Carpeta";
@@ -948,10 +996,16 @@ impl Renderer {
         let b_match_sel_bg = self.brush_alpha(&t.accent, 0.56).ok();
         let b_badge_bg = self.brush_alpha(&t.bg_row_hover, 0.95).ok();
 
-        // Smooth sliding selection highlight
-        if !state.rows.is_empty() && state.selected_row < visible_rows {
+        unsafe {
+            self.target.PushAxisAlignedClip(
+                &RectF { x: table_x, y: list_top, w: table_w, h: list_h }.to_d2d(),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+        // Smooth sliding selection highlight (clipped cleanly to viewport so partial bottom row keeps its highlight)
+        if !state.rows.is_empty() && state.selected_row < draw_rows {
             let sel_y = list_top + state.anim_sel_row * ROW_HEIGHT_MAIN;
-            if sel_y >= list_top - 2.0 && sel_y + ROW_HEIGHT_MAIN <= list_top + list_h + 2.0 {
+            if sel_y < list_top + list_h && sel_y + ROW_HEIGHT_MAIN > list_top {
                 self.fill_rounded(
                     RectF { x: table_x, y: sel_y, w: table_w, h: ROW_HEIGHT_MAIN - 2.0 },
                     6.0,
@@ -959,9 +1013,11 @@ impl Renderer {
                 );
             }
         }
-
-        for (i, row) in state.rows.iter().take(visible_rows).enumerate() {
+        for (i, row) in state.rows.iter().take(draw_rows).enumerate() {
             let ry = list_top + (i as f32) * ROW_HEIGHT_MAIN;
+            if ry >= list_top + list_h {
+                break;
+            }
             let row_r = RectF { x: table_x, y: ry, w: table_w, h: ROW_HEIGHT_MAIN - 2.0 };
             let row_selected = i == state.selected_row;
             let row_hovered = hover == HitTarget::ResultRow(i);
@@ -973,7 +1029,7 @@ impl Renderer {
             let fm = meta.get_meta(&full_path);
 
             for &(col, col_x, col_w) in &self.col_layout {
-                if col_w < 18.0 {
+                if col_w < 18.0 || col_x + col_w <= table_x || col_x >= table_right {
                     continue;
                 }
                 match col {
@@ -1130,6 +1186,9 @@ impl Renderer {
 
             self.hit_boxes.push((row_r, HitTarget::ResultRow(i)));
         }
+        unsafe {
+            self.target.PopAxisAlignedClip();
+        }
 
         // Minimalist variable vertical scrollbar (same style as FloatingBar: slim 4px -> 6px on hover,
         // proportional thumb with min contraction limit 24px and NO expansion cap, hidden when all fit)
@@ -1172,8 +1231,6 @@ impl Renderer {
         }
 
         // 6. Modular, interactive, customizable `Info bar` (flat segmented layout + status dot)
-        let info_h = 27.0;
-        let info_y = h - pad - info_h;
         let max_pill_w = (w - pad * 2.0 - 30.0).max(140.0);
         let dot_hex = if state.status_error.is_some() || !state.connected {
             "#EF4444"
@@ -1189,6 +1246,19 @@ impl Renderer {
             state.rows.get(state.selected_row)
         } else {
             None
+        };
+
+        let active_drive = Query::parse(&state.query, state.filter).required_drive();
+        let active_filter_label: Option<&str> = match state.filter {
+            FilterKind::All => None,
+            FilterKind::FoldersOnly => Some(strings.item_filter_folders),
+            FilterKind::FilesOnly => Some(strings.item_filter_files),
+            FilterKind::Images => Some(strings.item_filter_images),
+            FilterKind::Documents => Some(strings.item_filter_docs),
+            FilterKind::Media => Some(strings.item_filter_media),
+            FilterKind::Archives => Some(strings.item_filter_archives),
+            FilterKind::Code => Some(strings.item_filter_code),
+            FilterKind::Executables => Some(strings.item_filter_exe),
         };
 
         if let Some(row) = selected_row_opt {
@@ -1246,40 +1316,65 @@ impl Renderer {
             }
             if cfg.info_tags.drive {
                 segs.push((format!("{}:", row.drive as char), HitTarget::InfoBarArea, false));
+            } else if let Some(d) = active_drive {
+                segs.push((format!("{}:", d as char), HitTarget::InfoBarArea, false));
+            }
+            if let Some(lbl) = active_filter_label {
+                segs.push((lbl.to_string(), HitTarget::InfoBarArea, false));
             }
 
-            let mut total_w = 28.0_f32;
+            let pill_rad = info_h * 0.5;
+            let dot_left = 12.0_f32;
+            let text_left = 24.0_f32;
+            let right_pad = 13.0_f32;
+            let sep_gap = 16.0_f32;
+            let max_text_total = (max_pill_w - text_left - right_pad).max(60.0);
+
+            let mut fitted_count = 0usize;
+            let mut content_used = 0.0_f32;
             let mut widths: Vec<f32> = Vec::with_capacity(segs.len());
             for (idx, (txt, _, _)) in segs.iter().enumerate() {
-                let sw = self.measure_text_width(txt, &self.fmt_info, 260.0, info_h);
-                widths.push(sw);
-                total_w += sw + if idx > 0 { 16.0 } else { 0.0 };
+                let sw = self.measure_text_width(txt, &self.fmt_info, 320.0, info_h);
+                let needed = sw + if idx > 0 { sep_gap } else { 0.0 };
+                if idx == 0 {
+                    let clamped = sw.min(max_text_total);
+                    widths.push(clamped);
+                    content_used = clamped;
+                    fitted_count = 1;
+                } else if content_used + needed <= max_text_total {
+                    widths.push(sw);
+                    content_used += needed;
+                    fitted_count += 1;
+                } else {
+                    break;
+                }
             }
-            let info_w = total_w.clamp(120.0, max_pill_w);
+            let info_w = (text_left + content_used + right_pad).min(max_pill_w);
             let info_r = RectF { x: pad, y: info_y, w: info_w, h: info_h };
-            self.fill_rounded(info_r, 6.0, &b_info);
-            self.stroke_rounded(info_r, 6.0, &b_div, 0.8);
+            self.fill_rounded(info_r, pill_rad, &b_info);
+            self.stroke_rounded(info_r, pill_rad, &b_div, 0.8);
             self.hit_boxes.push((info_r, HitTarget::InfoBarArea));
 
             if let Ok(b_dot) = self.brush(dot_hex) {
                 self.fill_rounded(
-                    RectF { x: info_r.x + 9.0, y: info_r.y + (info_h - 6.0) * 0.5, w: 6.0, h: 6.0 },
+                    RectF { x: info_r.x + dot_left, y: info_r.y + (info_h - 6.0) * 0.5, w: 6.0, h: 6.0 },
                     3.0,
                     &b_dot,
                 );
             }
 
-            let mut cx = info_r.x + 21.0;
-            let max_x = info_r.x + info_r.w - 8.0;
-            for (idx, ((txt, target, is_primary), sw)) in segs.into_iter().zip(widths).enumerate() {
-                if cx >= max_x - 16.0 {
-                    break;
-                }
+            let mut cx = info_r.x + text_left;
+            for (idx, ((txt, target, is_primary), seg_w)) in segs
+                .into_iter()
+                .take(fitted_count)
+                .zip(widths)
+                .enumerate()
+            {
                 if idx > 0 {
                     unsafe {
                         self.target.DrawLine(
-                            D2D_POINT_2F { x: cx, y: info_r.y + 6.0 },
-                            D2D_POINT_2F { x: cx, y: info_r.y + info_h - 6.0 },
+                            D2D_POINT_2F { x: cx, y: info_r.y + 7.0 },
+                            D2D_POINT_2F { x: cx, y: info_r.y + info_h - 7.0 },
                             &b_div,
                             1.0,
                             None,
@@ -1287,7 +1382,6 @@ impl Renderer {
                     }
                     cx += 8.0;
                 }
-                let seg_w = sw.min((max_x - cx).max(0.0));
                 let seg_r = RectF { x: cx, y: info_r.y, w: seg_w, h: info_h };
                 let is_link_hov = matches!(target, HitTarget::InfoBarName | HitTarget::InfoBarLocation)
                     && hover == target;
@@ -1319,43 +1413,54 @@ impl Renderer {
                     format_count(state.total_entries),
                     strings.status_ready
                 )
-            } else if state.query.is_empty() {
-                let base = format!("{} {}", format_count(state.total_entries), strings.status_ready);
-                if state.paused {
-                    format!("{base} · {}", strings.status_paused)
-                } else {
-                    base
-                }
             } else {
-                let base = format!(
-                    "{} {} / {}",
-                    format_count(state.total_matches),
-                    strings.info_matches,
-                    format_count(state.total_entries)
-                );
-                if state.paused {
-                    format!("{base} · {}", strings.status_paused)
+                let mut base = if state.query.is_empty() {
+                    format!("{} {}", format_count(state.total_entries), strings.status_ready)
                 } else {
-                    base
+                    format!(
+                        "{} {} / {}",
+                        format_count(state.total_matches),
+                        strings.info_matches,
+                        format_count(state.total_entries)
+                    )
+                };
+                if let Some(d) = active_drive {
+                    base.push_str(&format!(" · {}:", d as char));
                 }
+                if let Some(lbl) = active_filter_label {
+                    base.push_str(&format!(" · {lbl}"));
+                }
+                if state.paused {
+                    base.push_str(&format!(" · {}", strings.status_paused));
+                }
+                base
             };
 
-            let text_w = self.measure_text_width(&status_text, &self.fmt_info, max_pill_w - 36.0, info_h);
-            let info_w = (text_w + 34.0).clamp(116.0, max_pill_w);
+            let pill_rad = info_h * 0.5;
+            let text_left = 24.0_f32;
+            let right_pad = 13.0_f32;
+            let text_w = self.measure_text_width(
+                &status_text,
+                &self.fmt_info,
+                (max_pill_w - text_left - right_pad).max(40.0),
+                info_h,
+            );
+            let info_w = (text_left + text_w + right_pad).min(max_pill_w);
             let info_r = RectF { x: pad, y: info_y, w: info_w, h: info_h };
-            self.fill_rounded(info_r, 6.0, &b_info);
-            self.stroke_rounded(info_r, 6.0, &b_div, 0.8);
+            self.fill_rounded(info_r, pill_rad, &b_info);
+            self.stroke_rounded(info_r, pill_rad, &b_div, 0.8);
             if state.scanning {
-                let prog_w = (info_r.w - 4.0) * (state.scan_percent as f32 / 100.0).clamp(0.04, 1.0);
+                let inner_w = (info_r.w - 22.0).max(8.0);
+                let prog_w = inner_w * (state.scan_percent as f32 / 100.0).clamp(0.04, 1.0);
                 self.fill_rounded(
-                    RectF { x: info_r.x + 2.0, y: info_r.y + info_h - 2.5, w: prog_w, h: 2.0 },
+                    RectF { x: info_r.x + 11.0, y: info_r.y + info_h - 3.0, w: prog_w, h: 2.0 },
                     1.0,
                     &b_acc,
                 );
             }
             if let Ok(b_dot) = self.brush(dot_hex) {
                 self.fill_rounded(
-                    RectF { x: info_r.x + 10.0, y: info_r.y + (info_h - 6.0) * 0.5, w: 6.0, h: 6.0 },
+                    RectF { x: info_r.x + 12.0, y: info_r.y + (info_h - 6.0) * 0.5, w: 6.0, h: 6.0 },
                     3.0,
                     &b_dot,
                 );
@@ -1363,10 +1468,67 @@ impl Renderer {
             self.draw_text(
                 &status_text,
                 &self.fmt_info,
-                RectF { x: info_r.x + 22.0, y: info_r.y, w: info_r.w - 30.0, h: info_r.h },
+                RectF {
+                    x: info_r.x + text_left,
+                    y: info_r.y,
+                    w: (info_r.w - text_left - right_pad).max(20.0),
+                    h: info_r.h,
+                },
                 if copied_toast { &b_acc } else { &b_txt },
             );
             self.hit_boxes.push((info_r, HitTarget::InfoBarArea));
+        }
+
+        // 6b. Minimalist horizontal scrollbar BELOW the info bar (shown only when fixed columns overflow viewport)
+        self.h_scrollbar = HScrollbarMetrics::default();
+        if h_scroll_needed {
+            let track_x = pad;
+            let track_w = (w - pad - 24.0 - track_x).max(48.0);
+            let track_y = h - h_bar_bottom_pad - h_bar_h;
+            let track_r = RectF {
+                x: track_x,
+                y: track_y,
+                w: track_w,
+                h: h_bar_h,
+            };
+            let ratio = (table_w / content_w).clamp(0.0, 1.0);
+            let thumb_w = (track_w * ratio).clamp(32.0, track_w);
+            let frac = if max_h_scroll > 0.0 {
+                (h_scroll / max_h_scroll).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let h_hover = matches!(hover, HitTarget::HScrollbarTrack | HitTarget::HScrollbarThumb);
+            let bar_h = if h_hover { 6.0 } else { 4.0 };
+            let slim_track = RectF {
+                x: track_r.x,
+                y: track_r.y + (track_r.h - bar_h) * 0.5,
+                w: track_r.w,
+                h: bar_h,
+            };
+            let thumb_r = RectF {
+                x: track_r.x + (track_r.w - thumb_w) * frac,
+                y: slim_track.y,
+                w: thumb_w,
+                h: bar_h,
+            };
+            self.h_scrollbar = HScrollbarMetrics {
+                visible: true,
+                track_x: track_r.x,
+                track_w: track_r.w,
+                thumb_w,
+                max_offset: max_h_scroll,
+            };
+            if let Ok(b_trk) = self.brush_alpha(&t.divider, 0.35) {
+                self.fill_rounded(slim_track, bar_h * 0.5, &b_trk);
+            }
+            if let Ok(b_th) =
+                self.brush_alpha(&t.text_secondary, if h_hover { 0.85 } else { 0.52 })
+            {
+                self.fill_rounded(thumb_r, bar_h * 0.5, &b_th);
+            }
+            self.hit_boxes.push((track_r, HitTarget::HScrollbarTrack));
+            self.hit_boxes.push((thumb_r, HitTarget::HScrollbarThumb));
         }
 
         // Bottom-right diagonal resize grip (`///`)
@@ -1931,14 +2093,18 @@ impl Renderer {
             self.hit_boxes.push((r, HitTarget::SettingsEntrance(*is_center)));
         }
 
-        // Interactive Floating Bar Hotkey capture button
+        // Side-by-side interactive Hotkey capture buttons (Floating bar + Return to main)
+        let hk_col_w = (mw - 36.0) * 0.5;
+        let hk_x_left = mx + 14.0;
+        let hk_x_right = hk_x_left + hk_col_w + 8.0;
+
         self.draw_text(
             s.settings_hotkey,
             &self.fmt_badge,
-            RectF { x: mx + 14.0, y: my + 402.0, w: mw - 28.0, h: 16.0 },
+            RectF { x: hk_x_left, y: my + 402.0, w: hk_col_w, h: 16.0 },
             b_sub,
         );
-        let r_hk = RectF { x: mx + 14.0, y: my + 420.0, w: mw - 28.0, h: 28.0 };
+        let r_hk = RectF { x: hk_x_left, y: my + 420.0, w: hk_col_w, h: 28.0 };
         if state.capturing_hotkey {
             self.fill_rounded(r_hk, 6.0, b_sel);
             self.stroke_rounded(r_hk, 6.0, b_acc, 1.3);
@@ -1953,8 +2119,42 @@ impl Renderer {
         } else {
             cfg.hotkey.display_label()
         };
-        self.draw_text(&hk_label, &self.fmt_row, RectF { x: r_hk.x + 10.0, ..r_hk }, b_txt);
+        self.draw_text(
+            &hk_label,
+            &self.fmt_info,
+            RectF { x: r_hk.x + 8.0, w: (r_hk.w - 16.0).max(20.0), ..r_hk },
+            b_txt,
+        );
         self.hit_boxes.push((r_hk, HitTarget::SettingsHotkey));
+
+        self.draw_text(
+            s.settings_open_main_hotkey,
+            &self.fmt_badge,
+            RectF { x: hk_x_right, y: my + 402.0, w: hk_col_w, h: 16.0 },
+            b_sub,
+        );
+        let r_main_hk = RectF { x: hk_x_right, y: my + 420.0, w: hk_col_w, h: 28.0 };
+        if state.capturing_open_main_hotkey {
+            self.fill_rounded(r_main_hk, 6.0, b_sel);
+            self.stroke_rounded(r_main_hk, 6.0, b_acc, 1.3);
+        } else {
+            if hover == HitTarget::SettingsOpenMainHotkey {
+                self.fill_rounded(r_main_hk, 6.0, b_hov);
+            }
+            self.stroke_rounded(r_main_hk, 6.0, b_border, 0.9);
+        }
+        let main_hk_label = if state.capturing_open_main_hotkey {
+            s.settings_hotkey_prompt.to_string()
+        } else {
+            cfg.open_main_hotkey.display_label()
+        };
+        self.draw_text(
+            &main_hk_label,
+            &self.fmt_info,
+            RectF { x: r_main_hk.x + 8.0, w: (r_main_hk.w - 16.0).max(20.0), ..r_main_hk },
+            b_txt,
+        );
+        self.hit_boxes.push((r_main_hk, HitTarget::SettingsOpenMainHotkey));
 
         // Startup toggle
         let r_start = RectF { x: mx + 14.0, y: my + 452.0, w: mw - 28.0, h: 24.0 };
@@ -2225,16 +2425,6 @@ impl Renderer {
             }) else {
                 return;
             };
-            let Ok(b_txt_dim) = (unsafe {
-                rt.CreateSolidColorBrush(&color_f_alpha(&t.text_primary, 0.68), None)
-            }) else {
-                return;
-            };
-            let Ok(b_sub_dim) = (unsafe {
-                rt.CreateSolidColorBrush(&color_f_alpha(&t.text_secondary, 0.62), None)
-            }) else {
-                return;
-            };
 
             unsafe {
                 rt.DrawLine(
@@ -2345,16 +2535,8 @@ impl Renderer {
                         fill_rr(rr, 10.0, &b_hov);
                     }
 
-                    // Shared relevance classification for Opción B (weak-match dimming)
-                    let rel = classify_match_relevance(
-                        &row.name,
-                        &row.parent_path,
-                        row.is_dir,
-                        &state.query,
-                    );
-                    let is_weak = !state.query.is_empty() && !row_selected && rel.is_weak();
-                    let row_txt_br = if is_weak { &b_txt_dim } else { &b_txt };
-                    let row_sub_br = if is_weak { &b_sub_dim } else { &b_sub };
+                    let row_txt_br = &b_txt;
+                    let row_sub_br = &b_sub;
 
                     // Native system icon (18x18 centered left)
                     if let Some(ic) = self.dc_icons.as_mut() {
@@ -2367,7 +2549,7 @@ impl Renderer {
                                     w: 18.0,
                                     h: 18.0,
                                 },
-                                if is_weak { 0.68 } else { 1.0 },
+                                1.0,
                             );
                         }
                     }

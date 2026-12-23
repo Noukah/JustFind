@@ -329,13 +329,13 @@ pub fn read_usn_batch(
     vol: &VolumeHandle,
     journal_id: u64,
     start_usn: i64,
-    timeout_ms: u64,
+    timeout_secs: u64,
 ) -> Result<UsnReadStatus, windows::core::Error> {
     let rujd = READ_USN_JOURNAL_DATA_V0 {
         StartUsn: start_usn,
         ReasonMask: USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE | USN_REASON_RENAME_NEW_NAME,
         ReturnOnlyOnClose: 1,
-        Timeout: timeout_ms,
+        Timeout: timeout_secs,
         BytesToWaitFor: 1,
         UsnJournalID: journal_id,
     };

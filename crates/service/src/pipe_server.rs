@@ -74,7 +74,7 @@ impl ServerContext {
     pub fn try_trigger_rescan(&self) -> Result<(), String> {
         {
             let guard = self.store.read().unwrap();
-            if guard.scanning {
+            if guard.is_scanning() {
                 return Err("Escaneo ya en curso".to_string());
             }
         }
@@ -98,7 +98,7 @@ impl ServerContext {
                 let s = self.store.read().unwrap();
                 Some(ServiceEvent::StatusReply {
                     total_entries: s.total_entries(),
-                    scanning: s.scanning,
+                    scanning: s.is_scanning(),
                     paused: self.paused.load(Ordering::Relaxed),
                     index_gen: s.index_gen,
                 })
@@ -108,7 +108,7 @@ impl ServerContext {
                 let s = self.store.read().unwrap();
                 let reply = ServiceEvent::StatusReply {
                     total_entries: s.total_entries(),
-                    scanning: s.scanning,
+                    scanning: s.is_scanning(),
                     paused: p,
                     index_gen: s.index_gen,
                 };

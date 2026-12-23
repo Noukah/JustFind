@@ -1,3 +1,4 @@
+use file_index_core::ipc::SortColumn;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -179,12 +180,24 @@ impl TableColumn {
             TableColumn::Modified => 88.0,
         }
     }
+
+    /// Single canonical mapping from every table column to its IPC `SortColumn`.
+    /// Adding a new `TableColumn` variant forces a compile-time decision here.
+    pub const fn sort_column(self) -> SortColumn {
+        match self {
+            TableColumn::Name => SortColumn::Name,
+            TableColumn::Location => SortColumn::Location,
+            TableColumn::Type => SortColumn::Type,
+            TableColumn::Size => SortColumn::Size,
+            TableColumn::Modified => SortColumn::Modified,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TableColumnWidths {
-    /// Relative integer weights (scaled proportionally across visible columns; Eq-safe for config tests).
+    /// Fixed column widths in DIPs (stay constant when resizing the window, like Everything).
     pub name: u32,
     pub location: u32,
     pub file_type: u32,
@@ -195,11 +208,11 @@ pub struct TableColumnWidths {
 impl Default for TableColumnWidths {
     fn default() -> Self {
         Self {
-            name: 360,
+            name: 350,
             location: 350,
             file_type: 75,
-            size: 105,
-            modified: 170,
+            size: 100,
+            modified: 190,
         }
     }
 }
@@ -274,6 +287,15 @@ impl Default for HotkeyConfig {
 }
 
 impl HotkeyConfig {
+    pub fn default_open_main() -> Self {
+        Self {
+            alt: false,
+            ctrl: true,
+            shift: true,
+            key: "Enter".into(),
+        }
+    }
+
     pub fn display_label(&self) -> String {
         let mut parts = Vec::new();
         if self.ctrl {
@@ -298,6 +320,20 @@ pub enum LanguagePref {
     En,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MainWindowGeometry {
+    /// Client width in DIPs (`None` uses default `MAIN_W`).
+    pub width_dip: Option<u32>,
+    /// Client height in DIPs (`None` uses default `MAIN_H`).
+    pub height_dip: Option<u32>,
+    /// Outer window top-left X in virtual screen pixels.
+    pub x: Option<i32>,
+    /// Outer window top-left Y in virtual screen pixels.
+    pub y: Option<i32>,
+    pub maximized: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -307,6 +343,8 @@ pub struct AppConfig {
     pub custom_fg: String,
     pub custom_accent: String,
     pub hotkey: HotkeyConfig,
+    #[serde(default = "HotkeyConfig::default_open_main")]
+    pub open_main_hotkey: HotkeyConfig,
     pub language: LanguagePref,
     pub start_with_windows: bool,
     pub omit_noisy_paths: bool,
@@ -319,6 +357,7 @@ pub struct AppConfig {
     pub dim_weak_results: bool,
     pub floating_center_expand: bool,
     pub info_tags: InfoBarTags,
+    pub main_window: MainWindowGeometry,
 }
 
 impl Default for AppConfig {
@@ -330,6 +369,7 @@ impl Default for AppConfig {
             custom_fg: "#F4F4F5".into(),
             custom_accent: "#3B82F6".into(),
             hotkey: HotkeyConfig::default(),
+            open_main_hotkey: HotkeyConfig::default_open_main(),
             language: LanguagePref::Auto,
             start_with_windows: true,
             omit_noisy_paths: false,
@@ -349,6 +389,7 @@ impl Default for AppConfig {
             dim_weak_results: true,
             floating_center_expand: false,
             info_tags: InfoBarTags::default(),
+            main_window: MainWindowGeometry::default(),
         }
     }
 }

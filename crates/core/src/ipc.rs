@@ -26,6 +26,8 @@ pub enum SortColumn {
     None,
     Name,
     Location,
+    Type,
+    Size,
     Modified,
 }
 

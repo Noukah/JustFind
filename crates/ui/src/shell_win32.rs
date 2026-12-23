@@ -457,6 +457,7 @@ fn key_name_to_vk(key: &str) -> u32 {
     let up = key.to_ascii_uppercase();
     match up.as_str() {
         "SPACE" => 0x20,
+        "ENTER" => 0x0D,
         "TAB" => 0x09,
         "INSERT" => 0x2D,
         "HOME" => 0x24,
@@ -488,6 +489,7 @@ fn key_name_to_vk(key: &str) -> u32 {
 pub fn vk_to_key_name(vk: u16) -> Option<String> {
     match vk {
         0x20 => Some("Space".into()),
+        0x0D => Some("Enter".into()),
         0x09 => Some("Tab".into()),
         0x2D => Some("Insert".into()),
         0x24 => Some("Home".into()),

@@ -6,6 +6,8 @@ const ICONS: &[(&str, &str)] = &[
     ("close", "close-fill.svg"),
     ("search", "magnifying-glass-bold.svg"),
     ("more", "more-2-line.svg"),
+    ("arrow_up", "arrow-up-s-line.svg"),
+    ("arrow_down", "arrow-down-s-line.svg"),
 ];
 
 fn sanitize_svg(raw: &str) -> String {

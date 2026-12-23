@@ -70,6 +70,7 @@ pub enum ShortcutCommand {
     RescanIndex,
     ToggleSettings,
     ToggleMaximize,
+    OpenInMain,
     Escape,
 }
 
@@ -104,6 +105,7 @@ pub fn resolve_shortcut(ev: KeyEvent) -> Option<ShortcutCommand> {
         // --- Selected file actions ---
         (false, false, false, K::Enter) => Some(C::OpenSelected),
         (true, false, _, K::Enter) => Some(C::RevealInFolder),
+        (true, true, _, K::Enter) => Some(C::OpenInMain),
         (false, true, false, K::F10) | (false, false, false, K::ContextMenu) => {
             Some(C::OpenContextMenu)
         }

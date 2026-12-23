@@ -243,11 +243,11 @@ fn floating_bar_dynamic_height_and_format_helpers() {
     assert!(st.sync_floating_height());
     assert_eq!(st.anim_target, floating_target_height(4));
 
-    // Smart shortened paths
+    // Smart shortened paths (always retain drive letter)
     assert_eq!(short_parent_path(r"D:\Backups", 3), r"D:\Backups");
     assert_eq!(
         short_parent_path(r"C:\Users\Blue\OneDrive\Documentos\Trabajo\2026", 2),
-        r"…\Trabajo\2026"
+        r"C:\…\Trabajo\2026"
     );
 
     // Type badges
@@ -381,4 +381,115 @@ fn dynamic_column_order_and_reorder() {
     // Resizing Size persists inside TableColumnWidths
     cfg.col_widths.set(C::Size, 220);
     assert_eq!(cfg.col_widths.get(C::Size), 220);
+}
+
+#[test]
+fn multivolume_scan_progress_open_in_main_and_highlight_skips_path_tokens() {
+    use desktop_search_ui::shortcuts::{
+        resolve_shortcut, KeyEvent, LogicalKey as K, ShortcutCommand as C,
+    };
+    use file_index_core::ipc::FilterKind;
+
+    // Multi-volume ScanProgress keeps scanning=true until every active drive reaches 100%
+    let mut st = AppState::new(WindowMode::MainWindow);
+    st.on_scan_progress(b'C', 40, 100_000);
+    assert!(st.scanning);
+    assert_eq!(st.scan_percent, 40);
+    st.on_scan_progress(b'D', 80, 150_000);
+    assert!(st.scanning);
+    assert_eq!(st.scan_percent, 60);
+    st.on_scan_progress(b'D', 100, 160_000);
+    assert!(st.scanning);
+    assert_eq!(st.scan_percent, 40);
+    st.on_scan_progress(b'C', 100, 200_000);
+    assert!(!st.scanning);
+    assert_eq!(st.scan_percent, 100);
+    assert_eq!(st.total_entries, 200_000);
+
+    // Ctrl+Shift+Enter resolves to OpenInMain
+    assert_eq!(
+        resolve_shortcut(KeyEvent {
+            key: K::Enter,
+            primary: true,
+            word_mod: true,
+            shift: true,
+        }),
+        Some(C::OpenInMain)
+    );
+
+    // on_open_main_window preserves query/filter/scroll_offset/selected_row and clears FloatingBar state
+    let mut f_st = AppState::new(WindowMode::FloatingBar);
+    f_st.query = "C: .pdf".into();
+    f_st.filter = FilterKind::Documents;
+    f_st.scroll_offset = 12;
+    f_st.selected_row = 3;
+    f_st.action_focus = RowActionFocus::Copy;
+    f_st.entrance_active = true;
+    assert_eq!(f_st.on_open_main_window(), UiAction::ShowMainWindow);
+    assert_eq!(f_st.mode, WindowMode::MainWindow);
+    assert_eq!(f_st.query, "C: .pdf");
+    assert_eq!(f_st.filter, FilterKind::Documents);
+    assert_eq!(f_st.scroll_offset, 12);
+    assert_eq!(f_st.selected_row, 3);
+    assert_eq!(f_st.action_focus, RowActionFocus::None);
+    assert!(!f_st.entrance_active);
+
+    // find_query_match_ranges skips drive, path, negation, and OR separator tokens
+    assert_eq!(
+        find_query_match_ranges("notepad.exe", "C: docs/contrato !temp notepad"),
+        vec![(0, 7)]
+    );
+    assert!(find_query_match_ranges("contrato.pdf", "C: docs/contrato !pdf").is_empty());
+
+    // Diacritic-insensitive highlight preserves exact UTF-8 byte offsets
+    assert_eq!(
+        find_query_match_ranges("niño_feliz.png", "nino png"),
+        vec![(0, 5), (12, 15)]
+    );
+    assert_eq!(
+        find_query_match_ranges("Álbum de cámara", "album camara"),
+        vec![(0, 6), (10, 17)]
+    );
+}
+
+#[test]
+fn main_window_geometry_roundtrip_and_defaults() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("geom_config.toml");
+
+    // Backward compat: old config without [main_window] loads cleanly
+    std::fs::write(&cfg_path, "language = \"Es\"\n").unwrap();
+    let legacy = AppConfig::load_from(&cfg_path);
+    assert_eq!(legacy.main_window.width_dip, None);
+    assert_eq!(legacy.main_window.height_dip, None);
+    assert_eq!(legacy.main_window.x, None);
+    assert_eq!(legacy.main_window.y, None);
+    assert!(!legacy.main_window.maximized);
+
+    // Roundtrip saved custom dimensions and position
+    let mut cfg = AppConfig::default();
+    cfg.main_window.width_dip = Some(1120);
+    cfg.main_window.height_dip = Some(740);
+    cfg.main_window.x = Some(180);
+    cfg.main_window.y = Some(95);
+    cfg.main_window.maximized = true;
+    cfg.save_to(&cfg_path).unwrap();
+
+    let loaded = AppConfig::load_from(&cfg_path);
+    assert_eq!(loaded.main_window, cfg.main_window);
+    assert_eq!(
+        loaded.open_main_hotkey.display_label(),
+        "Ctrl+Shift+Enter"
+    );
+
+    let st = AppState::new(WindowMode::MainWindow);
+    assert_eq!(st.h_scroll_offset, 0.0);
+
+    // Every TableColumn maps exhaustively to a SortColumn via the single const fn
+    use desktop_search_ui::config::TableColumn;
+    assert_eq!(TableColumn::Name.sort_column(), SortColumn::Name);
+    assert_eq!(TableColumn::Location.sort_column(), SortColumn::Location);
+    assert_eq!(TableColumn::Type.sort_column(), SortColumn::Type);
+    assert_eq!(TableColumn::Size.sort_column(), SortColumn::Size);
+    assert_eq!(TableColumn::Modified.sort_column(), SortColumn::Modified);
 }

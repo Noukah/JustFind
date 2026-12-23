@@ -364,3 +364,186 @@ fn extended_filter_categories_match_expected_extensions() {
     assert!(Query::parse("", FilterKind::FoldersOnly).matches("Proyectos", true));
     assert!(!Query::parse("", FilterKind::FoldersOnly).matches("main.rs", false));
 }
+
+#[test]
+fn drive_and_path_queries_parse_and_match_accurately() {
+    // Exact drive tokens and lowercase normalization
+    let q_c = Query::parse("C:", FilterKind::All);
+    assert!(!q_c.is_empty());
+    assert_eq!(q_c.required_drive(), Some(b'C'));
+    assert!(!q_c.has_path_clauses() || !q_c.has_positive_path_clause());
+    assert!(!q_c.has_name_terms());
+    assert!(q_c.matches_entry(b'C', r"C:\Windows", "notepad.exe", false));
+    assert!(!q_c.matches_entry(b'D', r"D:\Windows", "notepad.exe", false));
+
+    let q_c_lower = Query::parse("c:", FilterKind::All);
+    assert_eq!(q_c_lower.required_drive(), Some(b'C'));
+
+    let q_c_slash = Query::parse(r"C:\", FilterKind::All);
+    assert_eq!(q_c_slash.required_drive(), Some(b'C'));
+    assert!(!q_c_slash.has_positive_path_clause());
+
+    // Directory path without trailing slash + filename token (CUJ 1)
+    let q_notepad = Query::parse(r"C:\Windows\System32 notepad", FilterKind::All);
+    assert_eq!(q_notepad.required_drive(), Some(b'C'));
+    assert!(q_notepad.has_positive_path_clause());
+    assert!(q_notepad.has_name_terms());
+    assert!(q_notepad.matches_name_prefilter("notepad.exe", false));
+    assert!(q_notepad.matches_entry(b'C', r"C:\Windows\System32", "notepad.exe", false));
+    assert!(!q_notepad.matches_entry(b'C', r"C:\Users\Blue", "notepad.exe", false));
+    assert!(!q_notepad.matches_entry(b'D', r"D:\Windows\System32", "notepad.exe", false));
+
+    // Trailing slash vs no trailing slash
+    let q_no_slash = Query::parse(r"D:\Proyectos", FilterKind::All);
+    assert_eq!(q_no_slash.required_drive(), Some(b'D'));
+    assert!(q_no_slash.matches_entry(b'D', r"D:\", "Proyectos", true));
+    assert!(q_no_slash.matches_entry(b'D', r"D:\Proyectos", "main.rs", false));
+    assert!(!q_no_slash.matches_entry(b'C', r"C:\Proyectos", "main.rs", false));
+
+    let q_with_slash = Query::parse(r"D:\Proyectos\", FilterKind::All);
+    assert!(!q_with_slash.matches_entry(b'D', r"D:\", "Proyectos", true));
+    assert!(q_with_slash.matches_entry(b'D', r"D:\Proyectos", "main.rs", false));
+    assert!(!q_with_slash.matches_entry(b'D', r"D:\Proyectos2", "main.rs", false));
+
+    // Relative path with forward slash
+    let q_rel = Query::parse("docs/contrato", FilterKind::All);
+    assert_eq!(q_rel.required_drive(), None);
+    assert!(q_rel.has_positive_path_clause());
+    assert!(!q_rel.has_name_terms());
+    assert!(q_rel.matches_entry(b'C', r"C:\Users\Blue\docs", "contrato.pdf", false));
+    assert!(q_rel.matches_entry(b'D', r"D:\docs\contrato", "v1.pdf", false));
+    assert!(!q_rel.matches_entry(b'C', r"C:\Users\Blue\other", "contrato.pdf", false));
+
+    // Quoted path with spaces
+    let q_quoted = Query::parse(r#""C:\Program Files\App""#, FilterKind::All);
+    assert_eq!(q_quoted.required_drive(), Some(b'C'));
+    assert!(q_quoted.matches_entry(b'C', r"C:\Program Files\App", "app.exe", false));
+    assert!(!q_quoted.matches_entry(b'C', r"C:\Program Files (x86)\App", "app.exe", false));
+
+    // Explicit path: and negation !path:
+    let q_path = Query::parse("path:users !path:temp", FilterKind::All);
+    assert!(q_path.has_positive_path_clause());
+    assert_eq!(q_path.explicit_path_patterns(), vec!["users"]);
+    assert!(q_path.matches_entry(b'C', r"C:\Users\Blue\Docs", "a.txt", false));
+    assert!(!q_path.matches_entry(b'C', r"C:\Users\Blue\AppData\Local\Temp", "a.txt", false));
+
+    // Disjunction across drives: C: | D: informe
+    let q_or = Query::parse("C: | D: informe", FilterKind::All);
+    assert_eq!(q_or.required_drive(), None);
+    assert!(q_or.has_name_terms());
+    assert!(q_or.matches_entry(b'C', r"C:\Docs", "informe.pdf", false));
+    assert!(q_or.matches_entry(b'D', r"D:\Docs", "informe.pdf", false));
+    assert!(!q_or.matches_entry(b'E', r"E:\Docs", "informe.pdf", false));
+    assert!(!q_or.matches_entry(b'C', r"C:\Docs", "otro.pdf", false));
+
+    // Disjunction of absolute paths on different drives
+    let q_or_abs = Query::parse(r"C:\Windows\System32 | D:\Tools", FilterKind::All);
+    assert_eq!(q_or_abs.required_drive(), None);
+    assert!(q_or_abs.matches_entry(b'C', r"C:\Windows\System32", "cmd.exe", false));
+    assert!(q_or_abs.matches_entry(b'D', r"D:\Tools", "rg.exe", false));
+    assert!(!q_or_abs.matches_entry(b'C', r"C:\Tools", "rg.exe", false));
+
+    // Negated drive
+    let q_neg_drive = Query::parse("!C: informe", FilterKind::All);
+    assert_eq!(q_neg_drive.required_drive(), None);
+    assert!(!q_neg_drive.matches_entry(b'C', r"C:\Docs", "informe.pdf", false));
+    assert!(q_neg_drive.matches_entry(b'D', r"D:\Docs", "informe.pdf", false));
+}
+
+#[test]
+fn relevance_scoped_skips_noisy_penalty_and_ignores_path_tokens() {
+    use file_index_core::relevance::{
+        classify_match_relevance_scoped, score_name_only, score_path_for_query, score_path_only,
+    };
+
+    assert_eq!(score_path_only(r"C:\Windows\System32"), (-55, 2));
+    assert_eq!(score_path_for_query(r"C:\Windows\System32", true), (0, 1));
+    assert_eq!(
+        score_path_for_query(r"C:\Users\Blue\AppData\Documents", true),
+        (40, 0)
+    );
+
+    let scoped = classify_match_relevance_scoped(
+        "notepad.exe",
+        r"C:\Windows\System32",
+        false,
+        r"C:\Windows\System32 notepad",
+        true,
+    );
+    assert_eq!(scoped.path_penalty, 1);
+    assert!(!scoped.is_weak());
+
+    // Slash-separated path token and negated token must not be chosen as `first_token`
+    let (_, tier_slash, _) = score_name_only("enero.pdf", false, "D: facturas/2026 .pdf");
+    let (_, tier_plain, _) = score_name_only("enero.pdf", false, ".pdf");
+    assert_eq!(tier_slash, tier_plain);
+
+    let (_, tier_neg, _) = score_name_only("informe.pdf", false, "!temp informe");
+    assert_eq!(tier_neg, 0);
+}
+
+#[test]
+fn diacritic_folding_wildcard_fast_path_and_multi_token_relevance() {
+    use file_index_core::relevance::{classify_match_relevance, QueryScorer};
+    use file_index_core::text::{cmp_natural_folded, first_sort_key};
+    use std::cmp::Ordering;
+
+    // Diacritic-insensitive matching (Spanish accents & ñ)
+    assert!(Query::parse("album", FilterKind::All).matches("Álbum de cámara", true));
+    assert!(Query::parse("imagenes", FilterKind::All).matches("Imágenes", true));
+    assert!(Query::parse("nino", FilterKind::All).matches("niño_feliz.png", false));
+    assert!(Query::parse("espanol", FilterKind::All).matches("Nota_Español_ñ.txt", false));
+    assert!(Query::parse("album", FilterKind::All).matches_entry(
+        b'D',
+        r"D:\OneDrive\Imágenes",
+        "Álbum",
+        true
+    ));
+    assert!(Query::parse("path:imagenes", FilterKind::All).matches_entry(
+        b'D',
+        r"D:\OneDrive\Imágenes",
+        "foto.png",
+        false
+    ));
+
+    // Precompiled wildcard matching (ASCII fast path + Unicode)
+    assert!(Query::parse("*.png", FilterKind::All).matches("ChatGPT_2026.PNG", false));
+    assert!(Query::parse("foto_?.jpg", FilterKind::All).matches("foto_1.jpg", false));
+    assert!(!Query::parse("foto_?.jpg", FilterKind::All).matches("foto_12.jpg", false));
+    assert!(Query::parse("*nino*.png", FilterKind::All).matches("mi_niño_feliz.png", false));
+
+    // Repo/SDK internal markdown docs must lose to personal OneDrive/Pictures ChatGPT images
+    let chat_img = classify_match_relevance(
+        "ChatGPT Image 14 may 2026.png",
+        r"D:\OneDrive\Imágenes\Fondos de pantalla",
+        false,
+        "chat",
+    );
+    let flutter_md = classify_match_relevance(
+        "Chat.md",
+        r"D:\src\flutter\docs\contributing",
+        false,
+        "chat",
+    );
+    assert!(
+        chat_img.score > flutter_md.score,
+        "expected ChatGPT Image ({}) > flutter Chat.md ({})",
+        chat_img.score,
+        flutter_md.score
+    );
+
+    // Multi-token scoring rewards files matching extra tokens at word boundaries
+    let scorer = QueryScorer::new("chat image");
+    let mut scratch = String::new();
+    let (s_both, _, _) = scorer.score_name("ChatGPT Image.png", false, &mut scratch);
+    let (s_mid, _, _) = scorer.score_name("ChatGPT myimage.png", false, &mut scratch);
+    assert!(s_both > s_mid);
+
+    // Zero-alloc natural comparison & monotonic first_sort_key buckets
+    assert_eq!(cmp_natural_folded("file2.txt", "file10.txt"), Ordering::Less);
+    assert_eq!(cmp_natural_folded("file02.txt", "file2.txt"), Ordering::Less);
+    assert_eq!(cmp_natural_folded("Álbum", "alpha"), Ordering::Less);
+    assert_eq!(first_sort_key("Álbum"), first_sort_key("alpha"));
+    assert_eq!(first_sort_key("2.txt"), first_sort_key("10.txt"));
+    assert!(first_sort_key("alpha") < first_sort_key("beta"));
+}

@@ -1,16 +1,20 @@
-use crate::ntfs_parse::{frn_record_num, UsnAction};
+use crate::ntfs_parse::{
+    frn_record_num, is_extend_record, is_internal_ntfs_metadata, UsnAction,
+};
 use file_index_core::format::{
     read_mft_map, write_index, write_mft_map, Entry, FormatError, IndexBuildInput, MftMap,
     MftMapData, MmapIndex, SparseMftEntry, DENSE_EMPTY_SENTINEL, ENTRY_FLAG_DIR, MAX_PATH_DEPTH,
     ROOT_PARENT_IDX,
 };
 use file_index_core::ipc::{FilterKind, ResultRow, SortColumn, SortOrder};
-use file_index_core::query::{scan_mmap_index, Query};
-use file_index_core::relevance::{score_name_only, score_path_only, MAX_LOCATION_BONUS};
+use file_index_core::query::{scan_mmap_index, PathScratch, Query, TermKind};
+use file_index_core::relevance::{score_path_for_query, QueryScorer, MAX_LOCATION_BONUS};
+use file_index_core::text::{cmp_natural_folded, contains_ascii_ci, first_sort_key, fold_to_buf};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const COMPACT_SOFT_DELTAS: usize = 4_000;
@@ -44,6 +48,7 @@ pub struct VolumeStore {
     pub mft_map: MftMap,
     deleted_base: HashSet<u32>,
     deltas: HashMap<u64, DeltaEntry>,
+    excluded_extend_frns: HashSet<u64>,
     delta_ops_since_compact: usize,
     last_delta_at: Option<Instant>,
 }
@@ -113,6 +118,7 @@ impl VolumeStore {
             mft_map,
             deleted_base: HashSet::new(),
             deltas: HashMap::new(),
+            excluded_extend_frns: HashSet::new(),
             delta_ops_since_compact: 0,
             last_delta_at: None,
         }))
@@ -131,12 +137,20 @@ impl VolumeStore {
         std::fs::create_dir_all(data_dir)?;
         let (index_path, mft_map_path) = Self::paths_for(data_dir, &volume_guid);
 
+        // Pass 0: collect `$Extend` (record 11) and all of its descendants so internal
+        // NTFS metadata (`$UsnJrnl`, `$ObjId`, `$Quota`, `$RmMetadata`, `$TxfLog`, etc.)
+        // is never grafted onto the volume root while legitimate `$`-prefixed user files stay.
+        let excluded_extend_frns = collect_extend_frns(items);
+
         // Pass 1: assign entry indices (0 reserved for root)
         let mut frn_to_idx: HashMap<u64, u32> = HashMap::with_capacity(items.len() + 1);
         frn_to_idx.insert(root_frn, 0);
         let mut next_idx: u32 = 1;
         for item in items {
-            if item.frn == root_frn {
+            if item.frn == root_frn
+                || is_internal_ntfs_metadata(item.frn, &item.name)
+                || excluded_extend_frns.contains(&item.frn)
+            {
                 continue;
             }
             if frn_to_idx.entry(item.frn).or_insert(next_idx) == &mut next_idx {
@@ -159,7 +173,10 @@ impl VolumeStore {
         seen.insert(root_frn);
 
         for item in items {
-            if !seen.insert(item.frn) {
+            if is_internal_ntfs_metadata(item.frn, &item.name)
+                || excluded_extend_frns.contains(&item.frn)
+                || !seen.insert(item.frn)
+            {
                 continue;
             }
             let parent_idx = frn_to_idx
@@ -207,6 +224,7 @@ impl VolumeStore {
             mft_map,
             deleted_base: HashSet::new(),
             deltas: HashMap::new(),
+            excluded_extend_frns,
             delta_ops_since_compact: 0,
             last_delta_at: None,
         })
@@ -229,6 +247,17 @@ impl VolumeStore {
     ) {
         if usn > self.last_usn {
             self.last_usn = usn;
+        }
+        let parent_is_extend =
+            is_extend_record(parent_frn) || self.excluded_extend_frns.contains(&parent_frn);
+        if is_internal_ntfs_metadata(frn, &name)
+            || parent_is_extend
+            || self.excluded_extend_frns.contains(&frn)
+        {
+            if parent_is_extend && action != UsnAction::Delete {
+                self.excluded_extend_frns.insert(frn);
+            }
+            return;
         }
         match action {
             UsnAction::Delete => {
@@ -577,11 +606,142 @@ impl VolumeStore {
 
         let entries = self.index.entries();
         let base_len = entries.len() as u32;
+        let has_path = query.has_path_clauses();
+
+        // Direct streaming path for path-only queries (avoids allocating an 8 MB Vec<u32> of
+        // all volume indices and memoizes directory matches by `parent_idx`).
+        if has_path && !query.has_name_terms() {
+            let mut matched = 0u64;
+            let simple_path = extract_simple_positive_path(query);
+            let mut dir_cache: HashMap<u32, u8> = HashMap::new();
+            let mut last_parent = u32::MAX;
+            let mut last_parent_buf = String::with_capacity(128);
+            let mut path_scratch = PathScratch::with_capacity(192);
+            let mut fold_scratch = String::with_capacity(128);
+            let mut omit_scratch = String::with_capacity(128);
+
+            for (i, entry) in entries.iter().enumerate().skip(1) {
+                if (i & 0xFFFF) == 0 && active_gen.load(Ordering::Relaxed) != gen_id {
+                    return (0, true);
+                }
+                let idx = i as u32;
+                if self.deleted_base.contains(&idx) {
+                    continue;
+                }
+                let Some(name) = self.index.entry_name(idx) else {
+                    continue;
+                };
+                let is_dir = entry.is_dir();
+                if !query.matches_name_prefilter(name, is_dir) {
+                    continue;
+                }
+                let p_idx = entry.parent_idx;
+                let mut parent_loaded = false;
+                if let Some((pat, pat_tail)) = simple_path {
+                    let state = *dir_cache.entry(p_idx).or_insert_with(|| {
+                        if last_parent != p_idx {
+                            self.index.reconstruct_parent_path(idx, &mut last_parent_buf);
+                            last_parent = p_idx;
+                        }
+                        parent_loaded = true;
+                        classify_dir_for_simple_path(&last_parent_buf, pat, &mut fold_scratch)
+                    });
+                    if state == DIR_STATE_NO_MATCH {
+                        // Only check full path if `name` could complete a relative tail
+                        if let Some(tail) = pat_tail {
+                            fold_to_buf(name, &mut fold_scratch);
+                            if !fold_scratch.contains(tail) {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+                    if !parent_loaded && last_parent != p_idx {
+                        self.index.reconstruct_parent_path(idx, &mut last_parent_buf);
+                        last_parent = p_idx;
+                    }
+                    if state != DIR_STATE_ALL_CHILDREN_MATCH
+                        && !query.matches_entry_with_scratch(
+                            self.drive_letter,
+                            &last_parent_buf,
+                            name,
+                            is_dir,
+                            &mut path_scratch,
+                        )
+                    {
+                        continue;
+                    }
+                } else {
+                    if last_parent != p_idx {
+                        self.index.reconstruct_parent_path(idx, &mut last_parent_buf);
+                        last_parent = p_idx;
+                    }
+                    if !query.matches_entry_with_scratch(
+                        self.drive_letter,
+                        &last_parent_buf,
+                        name,
+                        is_dir,
+                        &mut path_scratch,
+                    ) {
+                        continue;
+                    }
+                }
+                if has_omit && is_omitted_buf(name, &last_parent_buf, omit_lower, &mut omit_scratch)
+                {
+                    continue;
+                }
+                matched += 1;
+                if *skip > 0 {
+                    *skip -= 1;
+                    continue;
+                }
+                if *take_remaining > 0 {
+                    rows_out.push(ResultRow {
+                        drive: self.drive_letter,
+                        entry_idx: idx,
+                        name: name.to_string(),
+                        parent_path: last_parent_buf.clone(),
+                        is_dir,
+                    });
+                    *take_remaining -= 1;
+                }
+            }
+            for (d_i, d) in self.deltas.values().enumerate() {
+                if !query.matches_name_prefilter(&d.name, d.is_dir) {
+                    continue;
+                }
+                self.reconstruct_delta_parent_path(d.parent_frn, &mut parent_buf);
+                if !query.matches_entry(self.drive_letter, &parent_buf, &d.name, d.is_dir) {
+                    continue;
+                }
+                if has_omit && is_omitted(&d.name, &parent_buf, omit_lower) {
+                    continue;
+                }
+                matched += 1;
+                if *skip > 0 {
+                    *skip -= 1;
+                    continue;
+                }
+                if *take_remaining > 0 {
+                    rows_out.push(ResultRow {
+                        drive: self.drive_letter,
+                        entry_idx: base_len.saturating_add(d_i as u32),
+                        name: d.name.clone(),
+                        parent_path: parent_buf.clone(),
+                        is_dir: d.is_dir,
+                    });
+                    *take_remaining -= 1;
+                }
+            }
+            return (matched, false);
+        }
+
         let scan = scan_mmap_index(&self.index, query, gen_id, active_gen);
         if scan.cancelled {
             return (0, true);
         }
-        if has_omit {
+        if has_omit || has_path {
             let mut matched = 0u64;
             for idx in scan.matches {
                 if idx == 0 || self.deleted_base.contains(&idx) {
@@ -590,8 +750,12 @@ impl VolumeStore {
                 let Some(name) = self.index.entry_name(idx) else {
                     continue;
                 };
+                let is_dir = entries[idx as usize].is_dir();
                 self.index.reconstruct_parent_path(idx, &mut parent_buf);
-                if is_omitted(name, &parent_buf, omit_lower) {
+                if has_path && !query.matches_entry(self.drive_letter, &parent_buf, name, is_dir) {
+                    continue;
+                }
+                if has_omit && is_omitted(name, &parent_buf, omit_lower) {
                     continue;
                 }
                 matched += 1;
@@ -605,15 +769,20 @@ impl VolumeStore {
                         entry_idx: idx,
                         name: name.to_string(),
                         parent_path: parent_buf.clone(),
-                        is_dir: entries[idx as usize].is_dir(),
+                        is_dir,
                     });
                     *take_remaining -= 1;
                 }
             }
             for (d_i, d) in self.deltas.values().enumerate() {
-                if query.matches(&d.name, d.is_dir) {
+                if query.matches_name_prefilter(&d.name, d.is_dir) {
                     self.reconstruct_delta_parent_path(d.parent_frn, &mut parent_buf);
-                    if is_omitted(&d.name, &parent_buf, omit_lower) {
+                    if has_path
+                        && !query.matches_entry(self.drive_letter, &parent_buf, &d.name, d.is_dir)
+                    {
+                        continue;
+                    }
+                    if has_omit && is_omitted(&d.name, &parent_buf, omit_lower) {
                         continue;
                     }
                     matched += 1;
@@ -690,7 +859,7 @@ impl VolumeStore {
     fn query_top_k_relevance(
         &self,
         query: &Query,
-        raw_text: &str,
+        scorer: &QueryScorer,
         omit_lower: &[String],
         gen_id: u64,
         active_gen: &AtomicU64,
@@ -704,7 +873,13 @@ impl VolumeStore {
         let entries = self.index.entries();
         let base_len = entries.len() as u32;
         let has_omit = !omit_lower.is_empty();
+        let has_path = query.has_path_clauses();
+        let explicit_path_scope = query.has_positive_path_clause();
         let mut parent_buf = String::with_capacity(128);
+        let mut path_scratch = PathScratch::with_capacity(192);
+        let mut score_scratch = String::with_capacity(64);
+        let mut omit_scratch = String::with_capacity(128);
+        let mut last_parent_idx = u32::MAX;
         let mut matched = 0u64;
 
         for idx in scan.matches {
@@ -714,14 +889,29 @@ impl VolumeStore {
             let Some(name) = self.index.entry_name(idx) else {
                 continue;
             };
-            let is_dir = entries[idx as usize].is_dir();
-            if has_omit {
-                self.index.reconstruct_parent_path(idx, &mut parent_buf);
-                if is_omitted(name, &parent_buf, omit_lower) {
+            let entry = &entries[idx as usize];
+            let is_dir = entry.is_dir();
+            if has_omit || has_path {
+                if last_parent_idx != entry.parent_idx {
+                    self.index.reconstruct_parent_path(idx, &mut parent_buf);
+                    last_parent_idx = entry.parent_idx;
+                }
+                if has_path
+                    && !query.matches_entry_with_scratch(
+                        self.drive_letter,
+                        &parent_buf,
+                        name,
+                        is_dir,
+                        &mut path_scratch,
+                    )
+                {
+                    continue;
+                }
+                if has_omit && is_omitted_buf(name, &parent_buf, omit_lower, &mut omit_scratch) {
                     continue;
                 }
                 matched += 1;
-                let (base_score, _, _) = score_name_only(name, is_dir, raw_text);
+                let (base_score, _, _) = scorer.score_name(name, is_dir, &mut score_scratch);
                 if heap.len() >= k {
                     if let Some(worst) = heap.peek() {
                         if base_score + MAX_LOCATION_BONUS < worst.score {
@@ -729,12 +919,12 @@ impl VolumeStore {
                         }
                     }
                 }
-                let (loc_score, _) = score_path_only(&parent_buf);
+                let (loc_score, _) = score_path_for_query(&parent_buf, explicit_path_scope);
                 let total_score = base_score + loc_score;
                 push_top_k(heap, k, total_score, self.drive_letter, idx, name, &parent_buf, is_dir);
             } else {
                 matched += 1;
-                let (base_score, _, _) = score_name_only(name, is_dir, raw_text);
+                let (base_score, _, _) = scorer.score_name(name, is_dir, &mut score_scratch);
                 if heap.len() >= k {
                     if let Some(worst) = heap.peek() {
                         if base_score + MAX_LOCATION_BONUS < worst.score {
@@ -742,24 +932,38 @@ impl VolumeStore {
                         }
                     }
                 }
-                self.index.reconstruct_parent_path(idx, &mut parent_buf);
-                let (loc_score, _) = score_path_only(&parent_buf);
+                if last_parent_idx != entry.parent_idx {
+                    self.index.reconstruct_parent_path(idx, &mut parent_buf);
+                    last_parent_idx = entry.parent_idx;
+                }
+                let (loc_score, _) = score_path_for_query(&parent_buf, explicit_path_scope);
                 let total_score = base_score + loc_score;
                 push_top_k(heap, k, total_score, self.drive_letter, idx, name, &parent_buf, is_dir);
             }
         }
 
         for (d_i, d) in self.deltas.values().enumerate() {
-            if !query.matches(&d.name, d.is_dir) {
+            if !query.matches_name_prefilter(&d.name, d.is_dir) {
                 continue;
             }
-            if has_omit {
+            if has_omit || has_path {
                 self.reconstruct_delta_parent_path(d.parent_frn, &mut parent_buf);
-                if is_omitted(&d.name, &parent_buf, omit_lower) {
+                if has_path
+                    && !query.matches_entry_with_scratch(
+                        self.drive_letter,
+                        &parent_buf,
+                        &d.name,
+                        d.is_dir,
+                        &mut path_scratch,
+                    )
+                {
+                    continue;
+                }
+                if has_omit && is_omitted_buf(&d.name, &parent_buf, omit_lower, &mut omit_scratch) {
                     continue;
                 }
                 matched += 1;
-                let (base_score, _, _) = score_name_only(&d.name, d.is_dir, raw_text);
+                let (base_score, _, _) = scorer.score_name(&d.name, d.is_dir, &mut score_scratch);
                 if heap.len() >= k {
                     if let Some(worst) = heap.peek() {
                         if base_score + MAX_LOCATION_BONUS < worst.score {
@@ -767,7 +971,7 @@ impl VolumeStore {
                         }
                     }
                 }
-                let (loc_score, _) = score_path_only(&parent_buf);
+                let (loc_score, _) = score_path_for_query(&parent_buf, explicit_path_scope);
                 let total_score = base_score + loc_score;
                 push_top_k(
                     heap,
@@ -781,7 +985,7 @@ impl VolumeStore {
                 );
             } else {
                 matched += 1;
-                let (base_score, _, _) = score_name_only(&d.name, d.is_dir, raw_text);
+                let (base_score, _, _) = scorer.score_name(&d.name, d.is_dir, &mut score_scratch);
                 if heap.len() >= k {
                     if let Some(worst) = heap.peek() {
                         if base_score + MAX_LOCATION_BONUS < worst.score {
@@ -790,7 +994,7 @@ impl VolumeStore {
                     }
                 }
                 self.reconstruct_delta_parent_path(d.parent_frn, &mut parent_buf);
-                let (loc_score, _) = score_path_only(&parent_buf);
+                let (loc_score, _) = score_path_for_query(&parent_buf, explicit_path_scope);
                 let total_score = base_score + loc_score;
                 push_top_k(
                     heap,
@@ -867,35 +1071,320 @@ fn push_top_k(
         });
         return;
     }
-    let name_lower = name.to_lowercase();
-    let better = heap
-        .peek()
-        .map(|worst| {
-            score > worst.score || (score == worst.score && name_lower < worst.name_lower)
-        })
-        .unwrap_or(false);
-    if better {
+    if heap.len() >= k {
+        let better = heap
+            .peek()
+            .map(|worst| {
+                score > worst.score
+                    || (score == worst.score
+                        && cmp_natural_folded(name, &worst.row.name) == CmpOrdering::Less)
+            })
+            .unwrap_or(false);
+        if !better {
+            return;
+        }
         heap.pop();
-        heap.push(MinScoredRow {
-            score,
-            name_lower,
-            row: ResultRow {
-                drive,
-                entry_idx,
-                name: name.to_string(),
-                parent_path: parent_path.to_string(),
-                is_dir,
-            },
-        });
+    }
+    let mut name_lower = String::with_capacity(name.len());
+    fold_to_buf(name, &mut name_lower);
+    heap.push(MinScoredRow {
+        score,
+        name_lower,
+        row: ResultRow {
+            drive,
+            entry_idx,
+            name: name.to_string(),
+            parent_path: parent_path.to_string(),
+            is_dir,
+        },
+    });
+}
+
+/// Zero-allocation alphabetical sort key for `SortColumn::Type` (matches UI badge ordering).
+#[inline]
+fn type_sort_key(name: &str, is_dir: bool) -> &str {
+    if is_dir {
+        return "DIR";
+    }
+    if let Some((_, ext)) = name.rsplit_once('.') {
+        if !ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return ext;
+        }
+    }
+    "FILE"
+}
+
+/// Top-K heap entry for global multi-volume Name / Location / Type sorting without truncating
+/// secondary volumes (`C:` + `D:` are always merged in exact global order).
+struct SortedHeapRow {
+    sort_col: SortColumn,
+    sort_order: SortOrder,
+    first_key: u32,
+    key: String,
+    name: String,
+    drive: u8,
+    entry_idx: u32,
+    is_dir: bool,
+    parent_frn_or_none: Option<u64>,
+    parent_path_opt: Option<String>,
+}
+
+impl SortedHeapRow {
+    fn cmp_logical(&self, other: &Self) -> CmpOrdering {
+        let primary = self.first_key.cmp(&other.first_key);
+        let base = if primary != CmpOrdering::Equal {
+            primary
+        } else if matches!(self.sort_col, SortColumn::Location | SortColumn::Type) {
+            cmp_natural_folded(&self.key, &other.key)
+                .then_with(|| cmp_natural_folded(&self.name, &other.name))
+                .then_with(|| self.drive.cmp(&other.drive))
+                .then_with(|| self.entry_idx.cmp(&other.entry_idx))
+        } else {
+            cmp_natural_folded(&self.name, &other.name)
+                .then_with(|| self.drive.cmp(&other.drive))
+                .then_with(|| self.entry_idx.cmp(&other.entry_idx))
+        };
+        match self.sort_order {
+            SortOrder::Asc => base,
+            SortOrder::Desc => base.reverse(),
+        }
     }
 }
 
+impl PartialEq for SortedHeapRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_logical(other) == CmpOrdering::Equal
+    }
+}
+
+impl Eq for SortedHeapRow {}
+
+impl PartialOrd for SortedHeapRow {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SortedHeapRow {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        // Max-heap on the logical order so `.peek()` is always the WORST item in Top-K.
+        self.cmp_logical(other)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_sorted_top_k(
+    heap: &mut BinaryHeap<SortedHeapRow>,
+    k: usize,
+    sort_col: SortColumn,
+    sort_order: SortOrder,
+    key: &str,
+    name: &str,
+    drive: u8,
+    entry_idx: u32,
+    is_dir: bool,
+    parent_frn_or_none: Option<u64>,
+    parent_path_opt: Option<String>,
+) {
+    if k == 0 {
+        return;
+    }
+    let cand_first = if matches!(sort_col, SortColumn::Location | SortColumn::Type) {
+        first_sort_key(key)
+    } else {
+        first_sort_key(name)
+    };
+    if heap.len() < k {
+        heap.push(SortedHeapRow {
+            sort_col,
+            sort_order,
+            first_key: cand_first,
+            key: key.to_string(),
+            name: name.to_string(),
+            drive,
+            entry_idx,
+            is_dir,
+            parent_frn_or_none,
+            parent_path_opt,
+        });
+        return;
+    }
+    if let Some(worst) = heap.peek() {
+        // O(1) monotonic single-scalar rejection eliminates ~99.9% of full string comparisons
+        let fast = cand_first.cmp(&worst.first_key);
+        let ord = if fast != CmpOrdering::Equal {
+            fast
+        } else if matches!(sort_col, SortColumn::Location | SortColumn::Type) {
+            cmp_natural_folded(key, &worst.key)
+                .then_with(|| cmp_natural_folded(name, &worst.name))
+                .then_with(|| drive.cmp(&worst.drive))
+                .then_with(|| entry_idx.cmp(&worst.entry_idx))
+        } else {
+            cmp_natural_folded(name, &worst.name)
+                .then_with(|| drive.cmp(&worst.drive))
+                .then_with(|| entry_idx.cmp(&worst.entry_idx))
+        };
+        let better = match sort_order {
+            SortOrder::Asc => ord == CmpOrdering::Less,
+            SortOrder::Desc => ord == CmpOrdering::Greater,
+        };
+        if better {
+            heap.pop();
+            heap.push(SortedHeapRow {
+                sort_col,
+                sort_order,
+                first_key: cand_first,
+                key: key.to_string(),
+                name: name.to_string(),
+                drive,
+                entry_idx,
+                is_dir,
+                parent_frn_or_none,
+                parent_path_opt,
+            });
+        }
+    }
+}
+
+const DIR_STATE_NO_MATCH: u8 = 0;
+const DIR_STATE_CHECK_CHILD: u8 = 1;
+const DIR_STATE_ALL_CHILDREN_MATCH: u8 = 2;
+
+/// Collects `$Extend` (MFT record 11) and every descendant FRN under `$Extend`.
+/// Runs with minimal transient memory (seeded only by `$Extend` children, depth-capped at 64).
+fn collect_extend_frns(items: &[RawMftItem]) -> HashSet<u64> {
+    let mut excluded_frns: HashSet<u64> = HashSet::new();
+    let mut excluded_dirs: HashSet<u64> = HashSet::new();
+    for item in items {
+        if is_extend_record(item.frn) || is_extend_record(item.parent_frn) {
+            excluded_frns.insert(item.frn);
+            if item.is_dir {
+                excluded_dirs.insert(item.frn);
+            }
+        }
+    }
+    if !excluded_dirs.is_empty() {
+        for _ in 0..64 {
+            let mut added = false;
+            for item in items {
+                if excluded_dirs.contains(&item.parent_frn) && excluded_frns.insert(item.frn) {
+                    if item.is_dir {
+                        excluded_dirs.insert(item.frn);
+                    }
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+    }
+    excluded_frns
+}
+
+/// Extracts `(pattern, optional_last_segment_lowercase)` when a query has a single simple
+/// positive, non-wildcard, case-insensitive `Path` term with no negated `Path` terms.
+fn extract_simple_positive_path(query: &Query) -> Option<(&str, Option<&str>)> {
+    let mut found: Option<&str> = None;
+    for clause in &query.clauses {
+        for term in &clause.alts {
+            if let TermKind::Path {
+                pattern,
+                pattern_chars,
+                case_sensitive,
+                ..
+            } = &term.kind
+            {
+                if term.negated
+                    || *case_sensitive
+                    || clause.alts.len() > 1
+                    || pattern_chars.is_some()
+                {
+                    return None;
+                }
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(pattern.as_str());
+            }
+        }
+    }
+    let pat = found?;
+    let bytes = pat.as_bytes();
+    let is_rooted = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    let tail = if is_rooted {
+        None
+    } else {
+        pat.rsplit('\\').next().filter(|s| !s.is_empty())
+    };
+    Some((pat, tail))
+}
+
+fn classify_dir_for_simple_path(parent_path: &str, pat_folded: &str, scratch: &mut String) -> u8 {
+    fold_to_buf(parent_path, scratch);
+    let bytes = pat_folded.as_bytes();
+    let is_rooted =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    if is_rooted {
+        if scratch.starts_with(pat_folded) {
+            DIR_STATE_ALL_CHILDREN_MATCH
+        } else if scratch.len() >= pat_folded.len() {
+            DIR_STATE_NO_MATCH
+        } else {
+            DIR_STATE_CHECK_CHILD
+        }
+    } else if scratch.contains(pat_folded) {
+        DIR_STATE_ALL_CHILDREN_MATCH
+    } else {
+        DIR_STATE_NO_MATCH
+    }
+}
+
+/// Zero-allocation omit pattern check (uses SIMD `memchr2` for ASCII strings and
+/// reuses `scratch` only for non-ASCII paths/names).
+#[inline]
+fn is_omitted_buf(name: &str, parent_path: &str, omit_lower: &[String], scratch: &mut String) -> bool {
+    let name_ascii = name.is_ascii();
+    let parent_ascii = parent_path.is_ascii();
+    if name_ascii && parent_ascii {
+        let nb = name.as_bytes();
+        let pb = parent_path.as_bytes();
+        return omit_lower.iter().any(|pat| {
+            !pat.is_empty()
+                && (contains_ascii_ci(nb, pat.as_bytes()) || contains_ascii_ci(pb, pat.as_bytes()))
+        });
+    }
+    let name_hit = if name_ascii {
+        let nb = name.as_bytes();
+        omit_lower
+            .iter()
+            .any(|pat| !pat.is_empty() && contains_ascii_ci(nb, pat.as_bytes()))
+    } else {
+        fold_to_buf(name, scratch);
+        omit_lower
+            .iter()
+            .any(|pat| !pat.is_empty() && scratch.contains(pat.as_str()))
+    };
+    if name_hit {
+        return true;
+    }
+    if parent_ascii {
+        let pb = parent_path.as_bytes();
+        omit_lower
+            .iter()
+            .any(|pat| !pat.is_empty() && contains_ascii_ci(pb, pat.as_bytes()))
+    } else {
+        fold_to_buf(parent_path, scratch);
+        omit_lower
+            .iter()
+            .any(|pat| !pat.is_empty() && scratch.contains(pat.as_str()))
+    }
+}
+
+#[inline]
 fn is_omitted(name: &str, parent_path: &str, omit_lower: &[String]) -> bool {
-    let name_l = name.to_ascii_lowercase();
-    let parent_l = parent_path.to_ascii_lowercase();
-    omit_lower
-        .iter()
-        .any(|pat| !pat.is_empty() && (name_l.contains(pat) || parent_l.contains(pat)))
+    let mut scratch = String::new();
+    is_omitted_buf(name, parent_path, omit_lower, &mut scratch)
 }
 
 fn build_mft_map(frn_to_idx: &HashMap<u64, u32>, usn_journal_id: u64, last_usn: i64) -> MftMap {
@@ -938,14 +1427,37 @@ fn build_mft_map(frn_to_idx: &HashMap<u64, u32>, usn_journal_id: u64, last_usn: 
     }
 }
 
+/// RAII guard that keeps `MultiVolumeStore::is_scanning()` true while at least
+/// one volume worker is actively scanning.
+pub struct ScanGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Default)]
 pub struct MultiVolumeStore {
     pub volumes: Vec<VolumeStore>,
-    pub scanning: bool,
+    active_scans: Arc<AtomicUsize>,
     pub index_gen: u64,
 }
 
 impl MultiVolumeStore {
+    pub fn is_scanning(&self) -> bool {
+        self.active_scans.load(Ordering::Acquire) > 0
+    }
+
+    pub fn begin_scan(&self) -> ScanGuard {
+        self.active_scans.fetch_add(1, Ordering::AcqRel);
+        ScanGuard {
+            counter: Arc::clone(&self.active_scans),
+        }
+    }
+
     pub fn total_entries(&self) -> u64 {
         self.volumes.iter().map(|v| v.total_entries()).sum()
     }
@@ -977,23 +1489,37 @@ impl MultiVolumeStore {
         active_gen: &AtomicU64,
     ) -> Option<(u64, Vec<ResultRow>)> {
         let q = Query::parse(text, filter);
+        let required_drive = q.required_drive();
+        let explicit_path_scope = q.has_positive_path_clause();
+        let explicit_paths = q.explicit_path_patterns();
+        let has_path = q.has_path_clauses();
         let omit_lower: Vec<String> = omit_patterns
             .iter()
             .map(|p| p.trim().to_ascii_lowercase())
-            .filter(|p| !p.is_empty())
+            .filter(|p| {
+                !p.is_empty()
+                    && (!explicit_path_scope
+                        || !explicit_paths.iter().any(|ep| ep.contains(p.as_str())))
+            })
             .collect();
-        let needs_relevance_sort = sort_col == SortColumn::None && !text.trim().is_empty();
+        let needs_relevance_sort = sort_col == SortColumn::None && q.has_name_terms();
         let clamped_limit = (limit as usize).min(256);
 
         // Streaming Top-K relevance ranking (no 8,192 cutoff, lazy parent_path pruning)
         if needs_relevance_sort && (offset as usize).saturating_add(clamped_limit) <= 512 {
             let k = (offset as usize).saturating_add(clamped_limit);
+            let scorer = QueryScorer::new(text);
             let mut heap: BinaryHeap<MinScoredRow> = BinaryHeap::with_capacity(k.min(256));
             let mut total_matches = 0u64;
             for vol in &self.volumes {
+                if let Some(req) = required_drive {
+                    if vol.drive_letter.to_ascii_uppercase() != req {
+                        continue;
+                    }
+                }
                 let (m, cancelled) = vol.query_top_k_relevance(
                     &q,
-                    text,
+                    &scorer,
                     &omit_lower,
                     gen_id,
                     active_gen,
@@ -1017,16 +1543,23 @@ impl MultiVolumeStore {
             return Some((total_matches, rows));
         }
 
-        let needs_service_sort =
-            needs_relevance_sort || matches!(sort_col, SortColumn::Name | SortColumn::Location);
-
-        if !needs_service_sort {
+        // For unsorted queries OR deep relevance scroll (> 512), stream directly from mmap so
+        // EVERY offset from 0 to total_matches returns real rows (never blank after 8,192!).
+        if !matches!(
+            sort_col,
+            SortColumn::Name | SortColumn::Location | SortColumn::Type
+        ) {
             let mut skip = offset as u64;
             let mut take_rem = clamped_limit;
             let mut rows = Vec::with_capacity(take_rem);
             let mut total_matches = 0u64;
 
             for vol in &self.volumes {
+                if let Some(req) = required_drive {
+                    if vol.drive_letter.to_ascii_uppercase() != req {
+                        continue;
+                    }
+                }
                 let (m, cancelled) = vol.query_rows(
                     &q,
                     &omit_lower,
@@ -1044,58 +1577,511 @@ impl MultiVolumeStore {
             return Some((total_matches, rows));
         }
 
-        // Collect a bounded window (up to 8,192 rows) for explicit Name/Location or deep scroll
-        let mut skip = 0u64;
-        let mut take_rem = 8_192usize;
-        let mut all_rows = Vec::with_capacity(256);
-        let mut total_matches = 0u64;
+        // Streaming Top-K global sort for Name / Location across ALL volumes (`C:` + `D:`)
+        // so secondary volumes are never starved by a per-volume truncation cap.
+        if (offset as usize).saturating_add(clamped_limit) <= 512 {
+            let k = (offset as usize).saturating_add(clamped_limit);
+            let mut heap: BinaryHeap<SortedHeapRow> = BinaryHeap::with_capacity(k.min(256));
+            let mut total_matches = 0u64;
+            let mut parent_buf = String::with_capacity(128);
+            let mut path_scratch = PathScratch::with_capacity(192);
+            let mut omit_scratch = String::with_capacity(128);
+            let has_omit = !omit_lower.is_empty();
 
-        for vol in &self.volumes {
-            let (m, cancelled) = vol.query_rows(
-                &q,
-                &omit_lower,
-                gen_id,
-                active_gen,
-                &mut skip,
-                &mut take_rem,
-                &mut all_rows,
-            );
-            if cancelled || active_gen.load(Ordering::Relaxed) != gen_id {
-                return None;
+            for vol in &self.volumes {
+                if let Some(req) = required_drive {
+                    if vol.drive_letter.to_ascii_uppercase() != req {
+                        continue;
+                    }
+                }
+                let entries = vol.index.entries();
+                let base_len = entries.len() as u32;
+                let mut last_parent_idx = u32::MAX;
+                let scan_indices: Option<Vec<u32>> =
+                    if q.is_empty() || (has_path && !q.has_name_terms()) {
+                        None
+                    } else {
+                        let scan = scan_mmap_index(&vol.index, &q, gen_id, active_gen);
+                        if scan.cancelled || active_gen.load(Ordering::Relaxed) != gen_id {
+                            return None;
+                        }
+                        Some(scan.matches)
+                    };
+
+                if let Some(matches) = scan_indices {
+                    for idx in matches {
+                        if idx == 0 || vol.deleted_base.contains(&idx) {
+                            continue;
+                        }
+                        let Some(name) = vol.index.entry_name(idx) else {
+                            continue;
+                        };
+                        let entry = &entries[idx as usize];
+                        let is_dir = entry.is_dir();
+                        let need_parent = has_omit || has_path || sort_col == SortColumn::Location;
+                        if need_parent && last_parent_idx != entry.parent_idx {
+                            vol.index.reconstruct_parent_path(idx, &mut parent_buf);
+                            last_parent_idx = entry.parent_idx;
+                        }
+                        if has_path
+                            && !q.matches_entry_with_scratch(
+                                vol.drive_letter,
+                                &parent_buf,
+                                name,
+                                is_dir,
+                                &mut path_scratch,
+                            )
+                        {
+                            continue;
+                        }
+                        if has_omit && is_omitted_buf(name, &parent_buf, &omit_lower, &mut omit_scratch) {
+                            continue;
+                        }
+                        total_matches += 1;
+                        let key = match sort_col {
+                            SortColumn::Location => parent_buf.as_str(),
+                            SortColumn::Type => type_sort_key(name, is_dir),
+                            _ => "",
+                        };
+                        let p_opt = if sort_col == SortColumn::Location {
+                            Some(parent_buf.clone())
+                        } else {
+                            None
+                        };
+                        push_sorted_top_k(
+                            &mut heap,
+                            k,
+                            sort_col,
+                            sort_order,
+                            key,
+                            name,
+                            vol.drive_letter,
+                            idx,
+                            is_dir,
+                            None,
+                            p_opt,
+                        );
+                    }
+                } else {
+                    for (i, entry) in entries.iter().enumerate().skip(1) {
+                        if (i & 0xFFFF) == 0 && active_gen.load(Ordering::Relaxed) != gen_id {
+                            return None;
+                        }
+                        let idx = i as u32;
+                        if vol.deleted_base.contains(&idx) {
+                            continue;
+                        }
+                        let Some(name) = vol.index.entry_name(idx) else {
+                            continue;
+                        };
+                        let is_dir = entry.is_dir();
+                        if !q.is_empty() && !q.matches_name_prefilter(name, is_dir) {
+                            continue;
+                        }
+                        let need_parent = has_omit || has_path || sort_col == SortColumn::Location;
+                        if need_parent && last_parent_idx != entry.parent_idx {
+                            vol.index.reconstruct_parent_path(idx, &mut parent_buf);
+                            last_parent_idx = entry.parent_idx;
+                        }
+                        if has_path
+                            && !q.matches_entry_with_scratch(
+                                vol.drive_letter,
+                                &parent_buf,
+                                name,
+                                is_dir,
+                                &mut path_scratch,
+                            )
+                        {
+                            continue;
+                        }
+                        if has_omit && is_omitted_buf(name, &parent_buf, &omit_lower, &mut omit_scratch) {
+                            continue;
+                        }
+                        total_matches += 1;
+                        let key = match sort_col {
+                            SortColumn::Location => parent_buf.as_str(),
+                            SortColumn::Type => type_sort_key(name, is_dir),
+                            _ => "",
+                        };
+                        let p_opt = if sort_col == SortColumn::Location {
+                            Some(parent_buf.clone())
+                        } else {
+                            None
+                        };
+                        push_sorted_top_k(
+                            &mut heap,
+                            k,
+                            sort_col,
+                            sort_order,
+                            key,
+                            name,
+                            vol.drive_letter,
+                            idx,
+                            is_dir,
+                            None,
+                            p_opt,
+                        );
+                    }
+                }
+
+                for (d_i, (&frn, d)) in vol.deltas.iter().enumerate() {
+                    if !q.is_empty() && !q.matches_name_prefilter(&d.name, d.is_dir) {
+                        continue;
+                    }
+                    let need_parent = has_omit || has_path || sort_col == SortColumn::Location;
+                    if need_parent {
+                        vol.reconstruct_delta_parent_path(d.parent_frn, &mut parent_buf);
+                    }
+                    if has_path
+                        && !q.matches_entry(vol.drive_letter, &parent_buf, &d.name, d.is_dir)
+                    {
+                        continue;
+                    }
+                    if has_omit && is_omitted(&d.name, &parent_buf, &omit_lower) {
+                        continue;
+                    }
+                    total_matches += 1;
+                    let key = match sort_col {
+                        SortColumn::Location => parent_buf.as_str(),
+                        SortColumn::Type => type_sort_key(&d.name, d.is_dir),
+                        _ => "",
+                    };
+                    let p_opt = if sort_col == SortColumn::Location {
+                        Some(parent_buf.clone())
+                    } else {
+                        None
+                    };
+                    push_sorted_top_k(
+                        &mut heap,
+                        k,
+                        sort_col,
+                        sort_order,
+                        key,
+                        &d.name,
+                        vol.drive_letter,
+                        base_len.saturating_add(d_i as u32),
+                        d.is_dir,
+                        Some(frn),
+                        p_opt,
+                    );
+                }
             }
-            total_matches += m;
+
+            let mut items: Vec<SortedHeapRow> = heap.into_vec();
+            items.sort_unstable_by(|a, b| a.cmp_logical(b));
+            let start = (offset as usize).min(items.len());
+            let end = (start + clamped_limit).min(items.len());
+            let mut rows = Vec::with_capacity(end - start);
+            for item in items.into_iter().skip(start).take(end - start) {
+                let parent_path = if let Some(p) = item.parent_path_opt {
+                    p
+                } else if let Some(vol) = self
+                    .volumes
+                    .iter()
+                    .find(|v| v.drive_letter == item.drive)
+                {
+                    if let Some(frn) = item.parent_frn_or_none {
+                        if let Some(d) = vol.deltas.get(&frn) {
+                            vol.reconstruct_delta_parent_path(d.parent_frn, &mut parent_buf);
+                        } else {
+                            parent_buf.clear();
+                        }
+                    } else {
+                        vol.index
+                            .reconstruct_parent_path(item.entry_idx, &mut parent_buf);
+                    }
+                    parent_buf.clone()
+                } else {
+                    String::new()
+                };
+                rows.push(ResultRow {
+                    drive: item.drive,
+                    entry_idx: item.entry_idx,
+                    name: item.name,
+                    parent_path,
+                    is_dir: item.is_dir,
+                });
+            }
+            return Some((total_matches, rows));
         }
 
-        all_rows.sort_unstable_by(|a, b| {
-            let ord = if needs_relevance_sort {
-                let sa = score_name_only(&a.name, a.is_dir, text).0 + score_path_only(&a.parent_path).0;
-                let sb = score_name_only(&b.name, b.is_dir, text).0 + score_path_only(&b.parent_path).0;
-                sb.cmp(&sa)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            } else {
-                match sort_col {
-                    SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                    SortColumn::Location => a
-                        .parent_path
-                        .to_lowercase()
-                        .cmp(&b.parent_path.to_lowercase())
-                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-                    _ => CmpOrdering::Equal,
+        // Lightweight index-only sorting for deep Name / Location scroll (> 512)
+        const MAX_SORT_REFS: usize = 250_000;
+        let mut refs: Vec<(u16, u32, Option<u64>)> = Vec::with_capacity(1024);
+        let mut total_matches = 0u64;
+        let mut parent_buf = String::with_capacity(128);
+        let has_omit = !omit_lower.is_empty();
+
+        for (v_i, vol) in self.volumes.iter().enumerate() {
+            if let Some(req) = required_drive {
+                if vol.drive_letter.to_ascii_uppercase() != req {
+                    continue;
                 }
-            };
-            if needs_relevance_sort {
-                ord
+            }
+            let vol_idx = v_i as u16;
+            if q.is_empty() {
+                let entries = vol.index.entries();
+                for (i, _e) in entries.iter().enumerate() {
+                    let idx = i as u32;
+                    if idx == 0 || vol.deleted_base.contains(&idx) {
+                        continue;
+                    }
+                    if has_omit {
+                        let Some(name) = vol.index.entry_name(idx) else {
+                            continue;
+                        };
+                        vol.index.reconstruct_parent_path(idx, &mut parent_buf);
+                        if is_omitted(name, &parent_buf, &omit_lower) {
+                            continue;
+                        }
+                    }
+                    total_matches += 1;
+                    if refs.len() < MAX_SORT_REFS {
+                        refs.push((vol_idx, idx, None));
+                    }
+                }
+                let base_len = entries.len() as u32;
+                for (d_i, (&frn, d)) in vol.deltas.iter().enumerate() {
+                    if has_omit {
+                        vol.reconstruct_delta_parent_path(d.parent_frn, &mut parent_buf);
+                        if is_omitted(&d.name, &parent_buf, &omit_lower) {
+                            continue;
+                        }
+                    }
+                    total_matches += 1;
+                    if refs.len() < MAX_SORT_REFS {
+                        refs.push((vol_idx, base_len.saturating_add(d_i as u32), Some(frn)));
+                    }
+                }
             } else {
+                let entries = vol.index.entries();
+                let scan_indices: Option<Vec<u32>> = if has_path && !q.has_name_terms() {
+                    None
+                } else {
+                    let scan = scan_mmap_index(&vol.index, &q, gen_id, active_gen);
+                    if scan.cancelled || active_gen.load(Ordering::Relaxed) != gen_id {
+                        return None;
+                    }
+                    Some(scan.matches)
+                };
+                if let Some(matches) = scan_indices {
+                    for idx in matches {
+                        if idx == 0 || vol.deleted_base.contains(&idx) {
+                            continue;
+                        }
+                        if has_omit || has_path {
+                            let Some(name) = vol.index.entry_name(idx) else {
+                                continue;
+                            };
+                            let is_dir = entries[idx as usize].is_dir();
+                            vol.index.reconstruct_parent_path(idx, &mut parent_buf);
+                            if has_path
+                                && !q.matches_entry(vol.drive_letter, &parent_buf, name, is_dir)
+                            {
+                                continue;
+                            }
+                            if has_omit && is_omitted(name, &parent_buf, &omit_lower) {
+                                continue;
+                            }
+                        }
+                        total_matches += 1;
+                        if refs.len() < MAX_SORT_REFS {
+                            refs.push((vol_idx, idx, None));
+                        }
+                    }
+                } else {
+                    for (i, entry) in entries.iter().enumerate().skip(1) {
+                        if (i & 0xFFFF) == 0 && active_gen.load(Ordering::Relaxed) != gen_id {
+                            return None;
+                        }
+                        let idx = i as u32;
+                        if vol.deleted_base.contains(&idx) {
+                            continue;
+                        }
+                        let Some(name) = vol.index.entry_name(idx) else {
+                            continue;
+                        };
+                        let is_dir = entry.is_dir();
+                        if !q.matches_name_prefilter(name, is_dir) {
+                            continue;
+                        }
+                        vol.index.reconstruct_parent_path(idx, &mut parent_buf);
+                        if !q.matches_entry(vol.drive_letter, &parent_buf, name, is_dir) {
+                            continue;
+                        }
+                        if has_omit && is_omitted(name, &parent_buf, &omit_lower) {
+                            continue;
+                        }
+                        total_matches += 1;
+                        if refs.len() < MAX_SORT_REFS {
+                            refs.push((vol_idx, idx, None));
+                        }
+                    }
+                }
+                let base_len = entries.len() as u32;
+                for (d_i, (&frn, d)) in vol.deltas.iter().enumerate() {
+                    if q.matches_name_prefilter(&d.name, d.is_dir) {
+                        if has_omit || has_path {
+                            vol.reconstruct_delta_parent_path(d.parent_frn, &mut parent_buf);
+                            if has_path
+                                && !q.matches_entry(
+                                    vol.drive_letter,
+                                    &parent_buf,
+                                    &d.name,
+                                    d.is_dir,
+                                )
+                            {
+                                continue;
+                            }
+                            if has_omit && is_omitted(&d.name, &parent_buf, &omit_lower) {
+                                continue;
+                            }
+                        }
+                        total_matches += 1;
+                        if refs.len() < MAX_SORT_REFS {
+                            refs.push((vol_idx, base_len.saturating_add(d_i as u32), Some(frn)));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback to direct streaming if the user somehow scrolled past MAX_SORT_REFS
+        if (offset as usize) >= refs.len() && (offset as u64) < total_matches {
+            let mut skip = offset as u64;
+            let mut take_rem = clamped_limit;
+            let mut rows = Vec::with_capacity(take_rem);
+            for vol in &self.volumes {
+                if let Some(req) = required_drive {
+                    if vol.drive_letter.to_ascii_uppercase() != req {
+                        continue;
+                    }
+                }
+                let (_, cancelled) = vol.query_rows(
+                    &q,
+                    &omit_lower,
+                    gen_id,
+                    active_gen,
+                    &mut skip,
+                    &mut take_rem,
+                    &mut rows,
+                );
+                if cancelled || active_gen.load(Ordering::Relaxed) != gen_id {
+                    return None;
+                }
+            }
+            return Some((total_matches, rows));
+        }
+
+        let volumes = &self.volumes;
+        let get_name = |v: u16, idx: u32, frn: Option<u64>| -> &str {
+            let vol = &volumes[v as usize];
+            match frn {
+                Some(f) => vol.deltas.get(&f).map(|d| d.name.as_str()).unwrap_or(""),
+                None => vol.index.entry_name(idx).unwrap_or(""),
+            }
+        };
+
+        if sort_col == SortColumn::Name {
+            refs.sort_unstable_by(|&(va, ia, fa), &(vb, ib, fb)| {
+                let na = get_name(va, ia, fa);
+                let nb = get_name(vb, ib, fb);
+                let ord = cmp_natural_folded(na, nb);
                 match sort_order {
                     SortOrder::Asc => ord,
                     SortOrder::Desc => ord.reverse(),
                 }
+            });
+        } else {
+            let mut pa = String::with_capacity(128);
+            let mut pb = String::with_capacity(128);
+            // Precompute parent strings once only for Location sort
+            let mut loc_items: Vec<(String, u16, u32, Option<u64>)> =
+                Vec::with_capacity(refs.len());
+            for (v, idx, frn) in refs.drain(..) {
+                let vol = &volumes[v as usize];
+                match frn {
+                    Some(f) => {
+                        if let Some(d) = vol.deltas.get(&f) {
+                            vol.reconstruct_delta_parent_path(d.parent_frn, &mut pa);
+                        } else {
+                            pa.clear();
+                        }
+                    }
+                    None => vol.index.reconstruct_parent_path(idx, &mut pa),
+                }
+                pb.clear();
+                pb.push_str(&pa);
+                loc_items.push((std::mem::take(&mut pb), v, idx, frn));
             }
-        });
+            loc_items.sort_unstable_by(|(la, va, ia, fa), (lb, vb, ib, fb)| {
+                let ord = cmp_natural_folded(la, lb)
+                    .then_with(|| cmp_natural_folded(get_name(*va, *ia, *fa), get_name(*vb, *ib, *fb)));
+                match sort_order {
+                    SortOrder::Asc => ord,
+                    SortOrder::Desc => ord.reverse(),
+                }
+            });
+            let start = (offset as usize).min(loc_items.len());
+            let end = (start + clamped_limit).min(loc_items.len());
+            let mut rows = Vec::with_capacity(end - start);
+            for (parent_path, v, idx, frn) in loc_items.into_iter().skip(start).take(end - start) {
+                let vol = &volumes[v as usize];
+                let (name, is_dir) = match frn {
+                    Some(f) => vol
+                        .deltas
+                        .get(&f)
+                        .map(|d| (d.name.clone(), d.is_dir))
+                        .unwrap_or_default(),
+                    None => (
+                        vol.index.entry_name(idx).unwrap_or("").to_string(),
+                        vol.index.entries()[idx as usize].is_dir(),
+                    ),
+                };
+                rows.push(ResultRow {
+                    drive: vol.drive_letter,
+                    entry_idx: idx,
+                    name,
+                    parent_path,
+                    is_dir,
+                });
+            }
+            return Some((total_matches, rows));
+        }
 
-        let start = (offset as usize).min(all_rows.len());
-        let end = (start + clamped_limit).min(all_rows.len());
-        Some((total_matches, all_rows[start..end].to_vec()))
+        let start = (offset as usize).min(refs.len());
+        let end = (start + clamped_limit).min(refs.len());
+        let mut rows = Vec::with_capacity(end - start);
+        for &(v, idx, frn) in &refs[start..end] {
+            let vol = &volumes[v as usize];
+            match frn {
+                Some(f) => {
+                    if let Some(d) = vol.deltas.get(&f) {
+                        vol.reconstruct_delta_parent_path(d.parent_frn, &mut parent_buf);
+                        rows.push(ResultRow {
+                            drive: vol.drive_letter,
+                            entry_idx: idx,
+                            name: d.name.clone(),
+                            parent_path: parent_buf.clone(),
+                            is_dir: d.is_dir,
+                        });
+                    }
+                }
+                None => {
+                    let name = vol.index.entry_name(idx).unwrap_or("").to_string();
+                    let is_dir = vol.index.entries()[idx as usize].is_dir();
+                    vol.index.reconstruct_parent_path(idx, &mut parent_buf);
+                    rows.push(ResultRow {
+                        drive: vol.drive_letter,
+                        entry_idx: idx,
+                        name,
+                        parent_path: parent_buf.clone(),
+                        is_dir,
+                    });
+                }
+            }
+        }
+        Some((total_matches, rows))
     }
 
     pub fn compact_all(&mut self, force: bool) {

@@ -136,13 +136,17 @@ pub struct AppState {
     pub has_user_selection: bool,
     pub action_focus: RowActionFocus,
     pub capturing_hotkey: bool,
+    pub capturing_open_main_hotkey: bool,
     pub scroll_offset: u32,
+    pub h_scroll_offset: f32,
     pub rows: Vec<ResultRow>,
     pub total_matches: u64,
     pub total_entries: u64,
     pub index_gen: u64,
     pub connected: bool,
     pub scanning: bool,
+    pub scanning_drives_mask: u32,
+    pub drive_progress: [u8; 26],
     pub paused: bool,
     pub scan_percent: u8,
     pub status_error: Option<String>,
@@ -189,13 +193,17 @@ impl AppState {
             has_user_selection: false,
             action_focus: RowActionFocus::None,
             capturing_hotkey: false,
+            capturing_open_main_hotkey: false,
             scroll_offset: 0,
+            h_scroll_offset: 0.0,
             rows: Vec::new(),
             total_matches: 0,
             total_entries: 0,
             index_gen: 0,
             connected: false,
             scanning: false,
+            scanning_drives_mask: 0,
+            drive_progress: [0u8; 26],
             paused: false,
             scan_percent: 0,
             status_error: None,
@@ -359,6 +367,7 @@ impl AppState {
         self.settings_open = false;
         self.info_menu_open = false;
         self.capturing_hotkey = false;
+        self.capturing_open_main_hotkey = false;
         match self.mode {
             WindowMode::FloatingBar if self.focused => {
                 self.mode = WindowMode::Hidden;
@@ -386,16 +395,51 @@ impl AppState {
         }
     }
 
+    /// Tracks scanning progress independently per drive letter so multi-volume scans
+    /// keep `self.scanning == true` until every active volume reports `100%`.
+    pub fn on_scan_progress(&mut self, drive: u8, percent: u8, total_entries: u64) {
+        self.total_entries = total_entries;
+        let d_upper = drive.to_ascii_uppercase();
+        if d_upper.is_ascii_uppercase() {
+            let idx = (d_upper - b'A') as usize;
+            let bit = 1u32 << idx;
+            let clamped = percent.min(100);
+            self.drive_progress[idx] = clamped;
+            if clamped >= 100 {
+                self.scanning_drives_mask &= !bit;
+            } else {
+                self.scanning_drives_mask |= bit;
+            }
+        }
+        self.scanning = self.scanning_drives_mask != 0;
+        if self.scanning {
+            let mut sum = 0u32;
+            let mut count = 0u32;
+            for idx in 0..26 {
+                if (self.scanning_drives_mask & (1u32 << idx)) != 0 {
+                    sum += self.drive_progress[idx] as u32;
+                    count += 1;
+                }
+            }
+            self.scan_percent = sum.checked_div(count).unwrap_or(0) as u8;
+        } else {
+            self.scan_percent = 100;
+        }
+    }
+
     pub fn on_open_main_window(&mut self) -> UiAction {
         self.mode = WindowMode::MainWindow;
         self.focused = true;
         self.open_menu = None;
+        self.action_focus = RowActionFocus::None;
+        self.entrance_active = false;
         UiAction::ShowMainWindow
     }
 
     pub fn on_escape(&mut self) -> UiAction {
-        if self.capturing_hotkey {
+        if self.capturing_hotkey || self.capturing_open_main_hotkey {
             self.capturing_hotkey = false;
+            self.capturing_open_main_hotkey = false;
             return UiAction::None;
         }
         if self.settings_open {

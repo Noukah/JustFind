@@ -8,6 +8,7 @@ pub const USN_REASON_CLOSE: u32 = 0x8000_0000;
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 
 pub const NTFS_ROOT_RECORD_NUM: u64 = 5;
+pub const NTFS_EXTEND_RECORD_NUM: u64 = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsnAction {
@@ -32,9 +33,18 @@ pub fn frn_record_num(frn: u64) -> u64 {
 }
 
 #[inline]
-pub fn is_internal_ntfs_metadata(frn: u64, name: &str) -> bool {
+pub fn is_extend_record(frn: u64) -> bool {
+    frn_record_num(frn) == NTFS_EXTEND_RECORD_NUM
+}
+
+/// Excludes reserved NTFS metadata records `0..=15` (preserving root `5`).
+/// Descendants of `$Extend` (record `11`, e.g. `$UsnJrnl`, `$RmMetadata`, `$TxfLog`)
+/// are filtered in `VolumeStore` using parent-FRN propagation so legitimate files
+/// starting with `$` (such as `$Recycle.Bin` or `$schema.json`) remain indexed.
+#[inline]
+pub fn is_internal_ntfs_metadata(frn: u64, _name: &str) -> bool {
     let rec = frn_record_num(frn);
-    (rec < 16 && rec != NTFS_ROOT_RECORD_NUM) || name.starts_with('$')
+    rec < 16 && rec != NTFS_ROOT_RECORD_NUM
 }
 
 /// Maps a closed USN record's `reason` bitmask to an index action.

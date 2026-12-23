@@ -353,40 +353,42 @@ impl MmapIndex {
     }
 
     /// Reconstructs the parent directory path (e.g. `C:\Users\Blue`) for `entry_idx`.
-    /// Stops at `MAX_PATH_DEPTH` to guard against corrupt parent cycles.
+    /// Uses a fixed stack buffer (zero heap allocation) and stops at `MAX_PATH_DEPTH`
+    /// to guard against corrupt parent cycles.
     pub fn reconstruct_parent_path(&self, entry_idx: u32, out: &mut String) {
         out.clear();
         let entries = self.entries();
         let Some(start_entry) = entries.get(entry_idx as usize) else {
             return;
         };
-        let mut parts: Vec<&str> = Vec::with_capacity(8);
-        let mut cur = start_entry.parent_idx;
+        let mut stack = [0u32; MAX_PATH_DEPTH];
         let mut depth = 0usize;
+        let mut cur = start_entry.parent_idx;
         while cur != ROOT_PARENT_IDX && depth < MAX_PATH_DEPTH {
             let Some(e) = entries.get(cur as usize) else {
                 break;
             };
-            if let Some(name) = self.entry_name(cur) {
-                if !name.is_empty() {
-                    parts.push(name);
-                }
-            }
+            stack[depth] = cur;
+            depth += 1;
             if e.parent_idx == cur {
                 break;
             }
             cur = e.parent_idx;
-            depth += 1;
         }
         out.push(self.header.drive_letter as char);
         out.push(':');
-        if parts.is_empty() {
-            out.push('\\');
-        } else {
-            for part in parts.iter().rev() {
-                out.push('\\');
-                out.push_str(part);
+        let mut wrote_segment = false;
+        for &node_idx in stack[..depth].iter().rev() {
+            if let Some(name) = self.entry_name(node_idx) {
+                if !name.is_empty() {
+                    out.push('\\');
+                    out.push_str(name);
+                    wrote_segment = true;
+                }
             }
+        }
+        if !wrote_segment {
+            out.push('\\');
         }
     }
 }

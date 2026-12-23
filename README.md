@@ -58,11 +58,11 @@ JustFind indexa directamente la tabla maestra de archivos (`$MFT`) de NTFS y esc
 | Función | Qué puedes hacer |
 | :--- | :--- |
 | **Indexado NTFS en tiempo real** | Escanea millones de rutas desde la `$MFT` en segundos y actualiza creaciones, borrados y renombrados al instante con `USN Journal`. |
-| **Ranking inteligente Top-K** | Prioriza archivos personales e imágenes en tus carpetas sobre librerías `.dll`, temporales o dependencias como `node_modules`. |
-| **Interfaz híbrida** | Alterna entre la ventana completa con columnas y una barra flotante antialiaseada invocable con un atajo global (`Alt + Space` por defecto). |
-| **Filtros y sintaxis rápida** | Filtra por categorías (`Imágenes`, `Documentos`, `Audio y video`, `Comprimidos`, `Código`, `Ejecutables`, carpetas) o usa operadores (`ext:`, `folder:`, `file:`, `\|`, `!`). |
-| **Columnas libres y redimensionables** | Reordena `Nombre`, `Ubicación`, `Tipo`, `Tamaño` y `Fecha` arrastrando encabezados y ajusta el ancho de cualquier columna. |
-| **Info bar modular** | Muestra las etiquetas que elijas (`Tipo`, `Tamaño`, `Ubicación`, `Modificado`, `Creado`, `Atributos`, `Disco`), con clic para copiar o abrir en el Explorador. |
+| **Ranking inteligente Top-K** | Prioriza archivos personales sobre librerías y documentación interna, con plegado de acentos (`album` → `Álbum`), orden natural Unicode multivolumen (`C:` + `D:`) y ruta rápida ASCII sin asignaciones. |
+| **Interfaz híbrida** | Alterna entre ventana completa (recuerda tamaño, posición y maximizado) y cápsula flotante con animación VSync (`DwmFlush`). Ambos atajos (`Alt + Space` y `Ctrl + Shift + Enter`) son personalizables. |
+| **Filtros y sintaxis rápida** | Busca por disco o ruta (`C:`, `docs/contrato`, `*.png`), filtra por categorías (`Imágenes`, `Documentos`, `Audio y video`, `Comprimidos`, `Código`, `Ejecutables`, carpetas) o usa operadores (`ext:`, `folder:`, `file:`, `\|`, `!`). |
+| **Columnas fijas y orden universal** | Reordena `Nombre`, `Ubicación`, `Tipo`, `Tamaño` y `Fecha` sin deformar anchos al redimensionar, ordena ascendente/descendente en **todas** las columnas con flechas SVG y usa scroll horizontal debajo de la *info bar* cuando exceden el ancho visible. |
+| **Info bar en cápsula** | Cápsula ajustada al contenido sin bordes sobrantes, con etiquetas configurables (`Tipo`, `Tamaño`, `Ubicación`, `Modificado`, `Creado`, `Atributos`, `Disco`) y clic para copiar o abrir en el Explorador. |
 | **Selector HSV estilo estudio** | Personaliza `Background`, `Foreground` y `Accent` en vivo con selector HSV o elige entre 7 temas predefinidos claros y oscuros. |
 | **Consumo estricto de memoria** | Usa un índice `mmap` en disco y carga metadatos solo para el lote visible en pantalla (~10 KB en UI), liberando memoria al ocultarse a la bandeja. |
 
@@ -97,7 +97,7 @@ cargo build --workspace --release
 
 1. Ejecuta `FileSearch-Setup.exe`, elige tu carpeta de instalación y marca si deseas iniciar JustFind con Windows.
 2. Espera unos segundos a que `NtfsIndexService` complete la lectura inicial de tus discos NTFS (verás el progreso real `%` en la barra inferior).
-3. Pulsa **`Alt + Space`** desde cualquier ventana para abrir la búsqueda flotante, escribe para filtrar y usa `↑`/`↓` + `Enter` para abrir, o **`→`** para elegir **`Carpeta`** / **`Copiar`**.
+3. Pulsa **`Alt + Space`** desde cualquier ventana para abrir la búsqueda flotante, escribe para filtrar y usa `↑`/`↓` + `Enter` para abrir, **`→`** para elegir **`Carpeta`** / **`Copiar`**, o **`Ctrl + Shift + Enter`** para saltar a la ventana principal (ambos atajos editables en Configuración).
 
 ---
 
@@ -126,6 +126,7 @@ Personaliza cada token de color con el selector HSV integrado o cambia de tema e
 | Si quieres… | Lee |
 | :--- | :--- |
 | Entender la arquitectura interna (`$MFT`, `USN`, `mmap`, IPC) | [docs/designs/ntfs-file-indexer-design.md](docs/designs/ntfs-file-indexer-design.md) |
+| Ver refinamientos v1.1 (multivolumen, rutas, VSync y roadmap) | [docs/designs/file-search-refinements-and-preview.md](docs/designs/file-search-refinements-and-preview.md) |
 | Consultar o modificar los atajos de teclado | [crates/ui/src/shortcuts.rs](crates/ui/src/shortcuts.rs) |
 | Revisar operadores de consulta y filtros por categoría | [crates/core/src/query.rs](crates/core/src/query.rs) |
 | Ver cómo se puntúa la relevancia Top-K | [crates/core/src/relevance.rs](crates/core/src/relevance.rs) |
