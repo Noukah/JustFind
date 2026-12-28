@@ -136,8 +136,9 @@ fn cmd_uninstall(purge_config: bool) -> Result<(), Box<dyn std::error::Error>> {
     }
     if purge_config {
         if let Some(appdata) = std::env::var_os("APPDATA") {
-            let cfg = PathBuf::from(appdata).join("NtfsFileSearch").join("config.toml");
-            let _ = std::fs::remove_file(cfg);
+            let dir = PathBuf::from(appdata).join("NtfsFileSearch");
+            let _ = std::fs::remove_file(dir.join("config.toml"));
+            let _ = std::fs::remove_file(dir.join("history.txt"));
         }
         unsafe {
             let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");

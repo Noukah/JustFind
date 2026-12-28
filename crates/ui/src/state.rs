@@ -1,4 +1,12 @@
+use crate::config::QueryHistory;
+use crate::folder_tree::ExpandedFolder;
 use file_index_core::ipc::{FilterKind, ResultRow, SortColumn, SortOrder};
+use std::collections::{BTreeSet, HashMap};
+
+pub const MAX_FOLDER_COUNT_CACHE: usize = 64;
+pub const MAX_MULTI_SELECT: usize = 500;
+pub const HISTORY_VISIBLE_ROWS: usize = 8;
+pub const HISTORY_ROW_H: f32 = 30.0;
 
 pub const FLOATING_COMPACT_H: f32 = 46.0;
 pub const FLOATING_HEADER_H: f32 = 48.0;
@@ -116,6 +124,13 @@ pub enum UiAction {
     QueryChanged,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeySlot {
+    GlobalFloating,
+    OpenMain,
+    Preview,
+}
+
 #[derive(Clone, Debug)]
 pub struct AppState {
     pub mode: WindowMode,
@@ -135,8 +150,17 @@ pub struct AppState {
     pub selected_row: usize,
     pub has_user_selection: bool,
     pub action_focus: RowActionFocus,
-    pub capturing_hotkey: bool,
-    pub capturing_open_main_hotkey: bool,
+    pub capturing_hotkey: Option<HotkeySlot>,
+    pub preview_session_active: bool,
+    pub folder_count_req_id: u64,
+    pub folder_counts: HashMap<(u8, u32), (u64, u64)>,
+    pub expanded_folder: Option<ExpandedFolder>,
+    pub selected_paths: BTreeSet<String>,
+    pub row_selection_anchor: Option<usize>,
+    pub history: QueryHistory,
+    pub history_open: bool,
+    pub history_index: usize,
+    pub history_scroll: usize,
     pub scroll_offset: u32,
     pub h_scroll_offset: f32,
     pub rows: Vec<ResultRow>,
@@ -192,8 +216,17 @@ impl AppState {
             selected_row: 0,
             has_user_selection: false,
             action_focus: RowActionFocus::None,
-            capturing_hotkey: false,
-            capturing_open_main_hotkey: false,
+            capturing_hotkey: None,
+            preview_session_active: false,
+            folder_count_req_id: 0,
+            folder_counts: HashMap::new(),
+            expanded_folder: None,
+            selected_paths: BTreeSet::new(),
+            row_selection_anchor: None,
+            history: QueryHistory::default(),
+            history_open: false,
+            history_index: 0,
+            history_scroll: 0,
             scroll_offset: 0,
             h_scroll_offset: 0.0,
             rows: Vec::new(),
@@ -244,11 +277,16 @@ impl AppState {
     }
 
     pub fn floating_phase(&self) -> FloatingPhase {
-        if self.query.is_empty() {
+        if self.query.is_empty() && !self.history_open {
             FloatingPhase::Compact
         } else {
             FloatingPhase::Expanded
         }
+    }
+
+    pub fn floating_history_height(&self) -> f32 {
+        let count = self.history.entries.len().min(HISTORY_VISIBLE_ROWS) as f32;
+        FLOATING_HEADER_H + 24.0 + count * HISTORY_ROW_H + 28.0
     }
 
     pub fn show_clear_button(&self) -> bool {
@@ -270,6 +308,9 @@ impl AppState {
     pub fn sync_floating_height(&mut self) -> bool {
         if self.mode != WindowMode::FloatingBar {
             return false;
+        }
+        if self.history_open && !self.history.entries.is_empty() {
+            return self.start_height_anim(self.floating_history_height(), EXPAND_DURATION_MS);
         }
         if self.query.is_empty() {
             return self.start_height_anim(FLOATING_COMPACT_H, COLLAPSE_DURATION_MS);
@@ -310,7 +351,11 @@ impl AppState {
         }
 
         // Smooth dropdown/modal fade-in (~120 ms)
-        let overlay_target = if self.open_menu.is_some() || self.settings_open || self.info_menu_open {
+        let overlay_target = if self.open_menu.is_some()
+            || self.settings_open
+            || self.info_menu_open
+            || self.history_open
+        {
             1.0
         } else {
             0.0
@@ -350,6 +395,7 @@ impl AppState {
             self.sort_col = col;
             self.sort_order = SortOrder::Asc;
         }
+        self.clear_view_overlays();
         self.scroll_offset = 0;
         self.selected_row = 0;
         self.has_user_selection = false;
@@ -359,6 +405,183 @@ impl AppState {
         UiAction::QueryChanged
     }
 
+    pub fn clear_view_overlays(&mut self) {
+        self.expanded_folder = None;
+        self.selected_paths.clear();
+        self.row_selection_anchor = None;
+        self.history_open = false;
+    }
+
+    pub fn insert_folder_count(
+        &mut self,
+        drive: u8,
+        entry_idx: u32,
+        index_gen: u64,
+        files: u64,
+        dirs: u64,
+    ) -> bool {
+        if index_gen != self.index_gen {
+            return false;
+        }
+        if self.folder_counts.len() >= MAX_FOLDER_COUNT_CACHE {
+            self.folder_counts.clear();
+        }
+        self.folder_counts
+            .insert((drive.to_ascii_uppercase(), entry_idx), (files, dirs));
+        true
+    }
+
+    pub fn get_folder_count(&self, row: &ResultRow) -> Option<(u64, u64)> {
+        if !row.is_dir {
+            return None;
+        }
+        self.folder_counts
+            .get(&(row.drive.to_ascii_uppercase(), row.entry_idx))
+            .copied()
+    }
+
+    /// Returns the active path (selected inline child if any, otherwise selected `ResultRow`).
+    pub fn selected_active_path(&self) -> Option<String> {
+        if let Some(exp) = &self.expanded_folder {
+            if let Some(ci) = exp.selected_child {
+                if let Some(child) = exp.children.get(ci) {
+                    return Some(child.full_path.clone());
+                }
+            }
+        }
+        self.selected_full_path()
+    }
+
+    pub fn select_single_path(&mut self, path: String, row_idx: Option<usize>) {
+        self.selected_paths.clear();
+        self.selected_paths.insert(path);
+        if let Some(idx) = row_idx {
+            self.selected_row = idx;
+            self.row_selection_anchor = Some(idx);
+        }
+        self.has_user_selection = true;
+    }
+
+    pub fn toggle_select_path(&mut self, path: String, row_idx: Option<usize>) {
+        if self.selected_paths.is_empty() && self.has_user_selection {
+            if let Some(prev) = self.selected_active_path() {
+                self.selected_paths.insert(prev);
+            }
+        }
+        if self.selected_paths.contains(&path) {
+            self.selected_paths.remove(&path);
+        } else if self.selected_paths.len() < MAX_MULTI_SELECT {
+            self.selected_paths.insert(path);
+        }
+        if let Some(idx) = row_idx {
+            self.selected_row = idx;
+            self.row_selection_anchor = Some(idx);
+        }
+        self.has_user_selection = true;
+    }
+
+    pub fn select_range_rows(&mut self, target_idx: usize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let max_idx = self.rows.len() - 1;
+        let clamped_target = target_idx.min(max_idx);
+        let anchor = self.row_selection_anchor.unwrap_or(self.selected_row).min(max_idx);
+        let (lo, hi) = if anchor <= clamped_target {
+            (anchor, clamped_target)
+        } else {
+            (clamped_target, anchor)
+        };
+        self.selected_paths.clear();
+        for row in self.rows[lo..=hi].iter().take(MAX_MULTI_SELECT) {
+            self.selected_paths.insert(join_row_path(row));
+        }
+        self.selected_row = clamped_target;
+        self.row_selection_anchor = Some(anchor);
+        self.has_user_selection = true;
+        self.expanded_folder = None;
+    }
+
+    pub fn select_range_from_anchor(&mut self, anchor_idx: usize, target_idx: usize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let max_idx = self.rows.len() - 1;
+        let a = anchor_idx.min(max_idx);
+        let t = target_idx.min(max_idx);
+        let (lo, hi) = if a <= t { (a, t) } else { (t, a) };
+        self.selected_paths.clear();
+        for row in self.rows[lo..=hi].iter().take(MAX_MULTI_SELECT) {
+            self.selected_paths.insert(join_row_path(row));
+        }
+        self.selected_row = t;
+        self.row_selection_anchor = Some(a);
+        self.has_user_selection = true;
+        self.expanded_folder = None;
+    }
+
+    pub fn select_all_loaded_rows(&mut self) {
+        if self.rows.is_empty() {
+            return;
+        }
+        self.selected_paths.clear();
+        for row in self.rows.iter().take(MAX_MULTI_SELECT) {
+            self.selected_paths.insert(join_row_path(row));
+        }
+        self.has_user_selection = true;
+        self.expanded_folder = None;
+    }
+
+    /// Returns all active selected paths for copy / Drag & Drop (falls back to single active row).
+    pub fn active_selected_paths(&self) -> Vec<String> {
+        if !self.selected_paths.is_empty() {
+            self.selected_paths.iter().cloned().collect()
+        } else {
+            self.selected_active_path().into_iter().collect()
+        }
+    }
+
+    pub fn is_path_selected(&self, path: &str) -> bool {
+        self.selected_paths.contains(path)
+    }
+
+    pub fn close_history(&mut self) -> bool {
+        if !self.history_open {
+            return false;
+        }
+        self.history_open = false;
+        self.history_index = 0;
+        self.history_scroll = 0;
+        self.sync_floating_height();
+        true
+    }
+
+    pub fn open_history(&mut self) -> bool {
+        if self.history.entries.is_empty() {
+            return false;
+        }
+        self.open_menu = None;
+        self.settings_open = false;
+        self.info_menu_open = false;
+        self.history_open = true;
+        self.history_index = 0;
+        self.history_scroll = 0;
+        self.sync_floating_height();
+        true
+    }
+
+    pub fn ensure_history_visible(&mut self) {
+        if self.history_index < self.history_scroll {
+            self.history_scroll = self.history_index;
+        } else if self.history_index >= self.history_scroll + HISTORY_VISIBLE_ROWS {
+            self.history_scroll = self.history_index + 1 - HISTORY_VISIBLE_ROWS;
+        }
+        let max_sc = self.history.entries.len().saturating_sub(HISTORY_VISIBLE_ROWS);
+        if self.history_scroll > max_sc {
+            self.history_scroll = max_sc;
+        }
+    }
+
     pub fn on_global_hotkey(&mut self) -> UiAction {
         if self.context_menu_open {
             return UiAction::None;
@@ -366,12 +589,13 @@ impl AppState {
         self.open_menu = None;
         self.settings_open = false;
         self.info_menu_open = false;
-        self.capturing_hotkey = false;
-        self.capturing_open_main_hotkey = false;
+        self.history_open = false;
+        self.capturing_hotkey = None;
         match self.mode {
             WindowMode::FloatingBar if self.focused => {
                 self.mode = WindowMode::Hidden;
                 self.focused = false;
+                self.preview_session_active = false;
                 UiAction::HideWindow
             }
             WindowMode::FloatingBar => {
@@ -431,15 +655,15 @@ impl AppState {
         self.mode = WindowMode::MainWindow;
         self.focused = true;
         self.open_menu = None;
+        self.history_open = false;
         self.action_focus = RowActionFocus::None;
         self.entrance_active = false;
         UiAction::ShowMainWindow
     }
 
     pub fn on_escape(&mut self) -> UiAction {
-        if self.capturing_hotkey || self.capturing_open_main_hotkey {
-            self.capturing_hotkey = false;
-            self.capturing_open_main_hotkey = false;
+        if self.capturing_hotkey.is_some() {
+            self.capturing_hotkey = None;
             return UiAction::None;
         }
         if self.settings_open {
@@ -454,8 +678,20 @@ impl AppState {
             self.open_menu = None;
             return UiAction::None;
         }
+        if self.history_open {
+            self.close_history();
+            return UiAction::None;
+        }
         if self.mode == WindowMode::MainWindow && self.selection_range().is_some() {
             self.sel_anchor = None;
+            return UiAction::None;
+        }
+        if self.selected_paths.len() > 1 {
+            self.selected_paths.clear();
+            return UiAction::None;
+        }
+        if self.mode == WindowMode::MainWindow && self.expanded_folder.is_some() {
+            self.expanded_folder = None;
             return UiAction::None;
         }
         if self.mode == WindowMode::FloatingBar {
@@ -469,6 +705,7 @@ impl AppState {
             self.anim_target = FLOATING_COMPACT_H;
             self.mode = WindowMode::Hidden;
             self.focused = false;
+            self.preview_session_active = false;
             return UiAction::HideWindow;
         }
         UiAction::None
@@ -477,9 +714,11 @@ impl AppState {
     pub fn on_focus_lost(&mut self) -> UiAction {
         self.focused = false;
         self.open_menu = None;
+        self.history_open = false;
         if self.mode == WindowMode::FloatingBar && !self.context_menu_open && self.query.is_empty()
         {
             self.mode = WindowMode::Hidden;
+            self.preview_session_active = false;
             return UiAction::HideWindow;
         }
         UiAction::None
@@ -495,6 +734,7 @@ impl AppState {
         self.selected_row = 0;
         self.has_user_selection = false;
         self.action_focus = RowActionFocus::None;
+        self.clear_view_overlays();
         self.scroll_offset = 0;
         self.status_error = None;
         self.query_gen += 1;
@@ -515,6 +755,7 @@ impl AppState {
         self.selected_row = 0;
         self.has_user_selection = false;
         self.action_focus = RowActionFocus::None;
+        self.clear_view_overlays();
         self.scroll_offset = 0;
         self.status_error = None;
         self.query_gen += 1;
@@ -544,6 +785,7 @@ impl AppState {
                 self.anim_target = FLOATING_COMPACT_H;
                 self.mode = WindowMode::Hidden;
                 self.focused = false;
+                self.preview_session_active = false;
                 return UiAction::HideWindow;
             }
         } else {
@@ -560,6 +802,8 @@ impl AppState {
         let max_idx = self.rows.len() - 1;
         let next = (self.selected_row as isize + delta).clamp(0, max_idx as isize) as usize;
         self.selected_row = next;
+        self.row_selection_anchor = Some(next);
+        self.selected_paths.clear();
         self.has_user_selection = true;
         self.action_focus = RowActionFocus::None;
     }

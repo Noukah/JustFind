@@ -65,6 +65,9 @@ JustFind indexa directamente la tabla maestra de archivos (`$MFT`) de NTFS y esc
 | **Info bar en cápsula** | Cápsula ajustada al contenido sin bordes sobrantes, con etiquetas configurables (`Tipo`, `Tamaño`, `Ubicación`, `Modificado`, `Creado`, `Atributos`, `Disco`) y clic para copiar o abrir en el Explorador. |
 | **Selector HSV estilo estudio** | Personaliza `Background`, `Foreground` y `Accent` en vivo con selector HSV o elige entre 7 temas predefinidos claros y oscuros. |
 | **Consumo estricto de memoria** | Usa un índice `mmap` en disco y carga metadatos solo para el lote visible en pantalla (~10 KB en UI), liberando memoria al ocultarse a la bandeja. |
+| **Vista previa con QuickLook / PowerToys Peek** | Previsualiza al instante con `Ctrl + Space` (personalizable) mediante Named Pipe de **QuickLook** (con seguimiento opcional) o **PowerToys Peek** (`PowerToys.Peek.UI.exe`, compatible con selección múltiple), sin incrustar visores en memoria. |
+| **Árbol de carpetas y conteo exacto** | Muestra archivos y subcarpetas directos al seleccionar una carpeta (`Info bar` y pie flotante) y despliega subcarpetas multinivel bajo demanda en `MainWindow` (`→` / `←` o chevron, con scroll propio y autocentrado). |
+| **Productividad nativa** | Selección múltiple (`Ctrl+Clic`, `Shift+Clic`, `Shift+↑/↓`, `Ctrl+Shift+A`, márgenes laterales de arrastre y auto-scroll continuo en bordes hasta 500 elementos), *Drag & Drop* (`CF_HDROP`), historial de 25 búsquedas (`Alt + ↓` o `↓` flotante), resaltado en `Ubicación` y exportación directa a CSV/TXT. |
 
 ---
 
@@ -127,6 +130,7 @@ Personaliza cada token de color con el selector HSV integrado o cambia de tema e
 | :--- | :--- |
 | Entender la arquitectura interna (`$MFT`, `USN`, `mmap`, IPC) | [docs/designs/ntfs-file-indexer-design.md](docs/designs/ntfs-file-indexer-design.md) |
 | Ver refinamientos v1.1 (multivolumen, rutas, VSync y roadmap) | [docs/designs/file-search-refinements-and-preview.md](docs/designs/file-search-refinements-and-preview.md) |
+| Ver diseño v1.2–v1.4 (QuickLook, árbol inline y productividad) | [docs/designs/quicklook-folder-tree-and-productivity.md](docs/designs/quicklook-folder-tree-and-productivity.md) |
 | Consultar o modificar los atajos de teclado | [crates/ui/src/shortcuts.rs](crates/ui/src/shortcuts.rs) |
 | Revisar operadores de consulta y filtros por categoría | [crates/core/src/query.rs](crates/core/src/query.rs) |
 | Ver cómo se puntúa la relevancia Top-K | [crates/core/src/relevance.rs](crates/core/src/relevance.rs) |
@@ -143,7 +147,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-**Licencia:** `[TODO: Añadir archivo LICENSE (MIT / Apache-2.0) en la raíz del repositorio]`
+**Licencia:** Dual [MIT](LICENSE-MIT) o [Apache-2.0](LICENSE-APACHE) (a tu elección). Ver avisos de terceros en [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 
 <p align="center">
   <a href="https://www.star-history.com/#Noukah/JustFind&Date">

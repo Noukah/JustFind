@@ -296,6 +296,15 @@ impl HotkeyConfig {
         }
     }
 
+    pub fn default_preview() -> Self {
+        Self {
+            alt: false,
+            ctrl: true,
+            shift: false,
+            key: "Space".into(),
+        }
+    }
+
     pub fn display_label(&self) -> String {
         let mut parts = Vec::new();
         if self.ctrl {
@@ -334,6 +343,10 @@ pub struct MainWindowGeometry {
     pub maximized: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -345,6 +358,10 @@ pub struct AppConfig {
     pub hotkey: HotkeyConfig,
     #[serde(default = "HotkeyConfig::default_open_main")]
     pub open_main_hotkey: HotkeyConfig,
+    #[serde(default = "HotkeyConfig::default_preview")]
+    pub preview_hotkey: HotkeyConfig,
+    #[serde(default = "default_true")]
+    pub preview_follow_selection: bool,
     pub language: LanguagePref,
     pub start_with_windows: bool,
     pub omit_noisy_paths: bool,
@@ -370,6 +387,8 @@ impl Default for AppConfig {
             custom_accent: "#3B82F6".into(),
             hotkey: HotkeyConfig::default(),
             open_main_hotkey: HotkeyConfig::default_open_main(),
+            preview_hotkey: HotkeyConfig::default_preview(),
+            preview_follow_selection: true,
             language: LanguagePref::Auto,
             start_with_windows: true,
             omit_noisy_paths: false,
@@ -592,4 +611,92 @@ pub fn hex_to_hsv(hex: &str) -> (f32, f32, f32) {
     };
     let s = if max < 1e-5 { 0.0 } else { d / max };
     (h.rem_euclid(360.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+}
+
+pub const MAX_RECENT_QUERIES: usize = 25;
+
+/// Bounded LRU list of recent searches persisted outside `config.toml` (`history.txt`)
+/// so manual comments and edits in `config.toml` are never overwritten.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryHistory {
+    pub entries: Vec<String>,
+}
+
+impl QueryHistory {
+    pub fn default_path() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("NtfsFileSearch").join("history.txt")
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(text) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut entries = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !entries.iter().any(|e: &String| e.eq_ignore_ascii_case(trimmed)) {
+                entries.push(trimmed.to_string());
+                if entries.len() >= MAX_RECENT_QUERIES {
+                    break;
+                }
+            }
+        }
+        Self { entries }
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut content = String::new();
+        for entry in self.entries.iter().take(MAX_RECENT_QUERIES) {
+            content.push_str(entry);
+            content.push('\n');
+        }
+        let tmp = path.with_extension("txt.tmp");
+        fs::write(&tmp, content)?;
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Inserts `query` at index 0 (deduplicating case-insensitively) and caps at 25 entries.
+    /// Returns `true` if the history changed.
+    pub fn push(&mut self, query: &str) -> bool {
+        let clean = query.replace(['\r', '\n'], " ");
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(first) = self.entries.first() {
+            if first == trimmed {
+                return false;
+            }
+        }
+        self.entries.retain(|e| !e.eq_ignore_ascii_case(trimmed));
+        self.entries.insert(0, trimmed.to_string());
+        self.entries.truncate(MAX_RECENT_QUERIES);
+        true
+    }
+
+    pub fn remove(&mut self, idx: usize) -> bool {
+        if idx < self.entries.len() {
+            self.entries.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
 }

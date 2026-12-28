@@ -563,3 +563,145 @@ fn global_sort_merges_all_volumes_and_orders_unicode_naturally() {
         .unwrap();
     assert_eq!(type_desc.last().unwrap().name, "Álbum de cámara");
 }
+
+#[test]
+fn folder_child_count_handles_base_deletes_deltas_renames_and_stale_gen() {
+    let dir = tempdir().unwrap();
+    let guid = [21u8; 16];
+    let root = (1u64 << 48) | 5;
+    let folder_frn = (1u64 << 48) | 110;
+    let sub_frn = (1u64 << 48) | 111;
+    let file_keep_frn = (1u64 << 48) | 112;
+    let file_del_frn = (1u64 << 48) | 113;
+    let new_folder_frn = (1u64 << 48) | 150;
+
+    let items = vec![
+        RawMftItem { frn: folder_frn, parent_frn: root, name: "Proyectos".into(), is_dir: true },
+        RawMftItem { frn: sub_frn, parent_frn: folder_frn, name: "Sub".into(), is_dir: true },
+        RawMftItem { frn: file_keep_frn, parent_frn: folder_frn, name: "keep.rs".into(), is_dir: false },
+        RawMftItem { frn: file_del_frn, parent_frn: folder_frn, name: "del.rs".into(), is_dir: false },
+    ];
+    let mut vol =
+        VolumeStore::build_from_items(dir.path(), b'C', guid, 1, 10, root, &items).unwrap();
+    let base_folder_idx = vol.mft_map.lookup(folder_frn).unwrap();
+    assert_eq!(vol.count_direct_children(base_folder_idx), (2, 1));
+
+    // Delete one base file and add one delta file + one new delta folder
+    vol.apply_usn(UsnAction::Delete, file_del_frn, folder_frn, "del.rs".into(), false, 11);
+    vol.apply_usn(UsnAction::Create, (1u64 << 48) | 114, folder_frn, "added.md".into(), false, 12);
+    vol.apply_usn(UsnAction::Create, new_folder_frn, root, "Nueva".into(), true, 13);
+    vol.apply_usn(UsnAction::Create, (1u64 << 48) | 151, new_folder_frn, "x.txt".into(), false, 14);
+    assert_eq!(vol.count_direct_children(base_folder_idx), (2, 1));
+
+    // Rename base folder into deltas -> renamed folder MUST still count its old base children + deltas!
+    vol.apply_usn(UsnAction::Rename, folder_frn, root, "Proyectos_Renamed".into(), true, 15);
+    let mut store = MultiVolumeStore::default();
+    store.upsert_volume(vol);
+    let gen = store.index_gen;
+    let active_gen = AtomicU64::new(1);
+    let (_, rows) = store
+        .query("Proyectos_Renamed", FilterKind::All, SortColumn::None, SortOrder::Asc, &[], 0, 10, 1, &active_gen)
+        .unwrap();
+    let renamed_idx = rows[0].entry_idx;
+    assert_eq!(store.count_folder_children(b'C', renamed_idx, gen), Some((2, 1)));
+
+    // Stale index_gen rejected
+    assert_eq!(store.count_folder_children(b'C', renamed_idx, gen + 99), None);
+
+    // New delta folder count
+    let (_, nrows) = store
+        .query("Nueva", FilterKind::All, SortColumn::None, SortOrder::Asc, &[], 0, 10, 1, &active_gen)
+        .unwrap();
+    assert_eq!(store.count_folder_children(b'C', nrows[0].entry_idx, gen), Some((1, 0)));
+}
+
+#[test]
+fn export_query_streams_without_cancelling_ui_queries() {
+    let dir = tempdir().unwrap();
+    let root = (1u64 << 48) | 5;
+    let items: Vec<RawMftItem> = (0..1_200u64)
+        .map(|i| RawMftItem {
+            frn: 100 + i,
+            parent_frn: root,
+            name: format!("doc_{i:04}.txt"),
+            is_dir: false,
+        })
+        .collect();
+    let vol = VolumeStore::build_from_items(dir.path(), b'D', [31u8; 16], 1, 1, root, &items).unwrap();
+    let mut multi = MultiVolumeStore::default();
+    multi.upsert_volume(vol);
+
+    let store = Arc::new(RwLock::new(multi));
+    let stop = Arc::new(AtomicBool::new(false));
+    let ctx = ServerContext::new(store, Arc::clone(&stop), Duration::from_secs(60), Arc::new(|| {}));
+
+    let pipe_name = format!(r"\\.\pipe\ntfs_export_test_{}", std::process::id());
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let srv_pipe = pipe_name.clone();
+    let srv_ctx = Arc::clone(&ctx);
+    let srv_handle = std::thread::spawn(move || {
+        let _ = run_pipe_server(srv_pipe, None, srv_ctx, Some(ready_tx));
+    });
+    ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    // Open UI connection and Export connection concurrently (retry briefly while server creates 2nd instance)
+    let mut ui_client = OpenOptions::new().read(true).write(true).open(&pipe_name).unwrap();
+    let mut ex_client = loop {
+        match OpenOptions::new().read(true).write(true).open(&pipe_name) {
+            Ok(f) => break f,
+            Err(e) if e.raw_os_error() == Some(231) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => panic!("failed to open export pipe: {e}"),
+        }
+    };
+
+    write_frame(
+        &mut ex_client,
+        &ClientRequest::ExportQuery {
+            text: ".txt".into(),
+            filter: FilterKind::All,
+            omit_patterns: vec![],
+            max_rows: 100_000,
+        },
+    )
+    .unwrap();
+    write_frame(
+        &mut ui_client,
+        &ClientRequest::Query {
+            gen_id: 77,
+            text: "doc_0005".into(),
+            offset: 0,
+            limit: 10,
+            filter: FilterKind::All,
+            sort_col: SortColumn::None,
+            sort_order: SortOrder::Asc,
+            omit_patterns: vec![],
+        },
+    )
+    .unwrap();
+
+    let mut exported = 0usize;
+    loop {
+        match read_frame::<_, ServiceEvent>(&mut ex_client).unwrap() {
+            ServiceEvent::ExportChunk { rows, done } => {
+                exported += rows.len();
+                if done {
+                    break;
+                }
+            }
+            other => panic!("unexpected export frame: {other:?}"),
+        }
+    }
+    assert_eq!(exported, 1_200);
+
+    match read_frame::<_, ServiceEvent>(&mut ui_client).unwrap() {
+        ServiceEvent::QueryResult { gen_id: 77, total_matches: 1, rows } => {
+            assert_eq!(rows[0].name, "doc_0005.txt");
+        }
+        other => panic!("unexpected ui frame: {other:?}"),
+    }
+
+    drop(ui_client);
+    drop(ex_client);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv_handle.join();
+}

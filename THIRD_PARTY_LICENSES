@@ -1,0 +1,15 @@
+# Third-Party Licenses & Notices
+
+JustFind bundles or uses the following third-party assets and components:
+
+## Fonts
+- **Figtree** — Licensed under the **SIL Open Font License, Version 1.1** (OFL-1.1).
+  Copyright (c) The Figtree Project Authors.
+  https://scripts.sil.org/OFL
+
+## Icons
+- **UI SVG Icons** (`crates/ui/assets/` and `UI Icons/`) — Vector UI icons inspired by **Remix Icon**, licensed under the **Apache License, Version 2.0**.
+  https://github.com/Remix-Design/RemixIcon
+
+## Rust Crates
+All direct and transitive Rust dependencies are licensed under permissive open-source licenses (MIT / Apache-2.0 / BSD / Zlib / Unicode-3.0). See `Cargo.lock` and each crate's repository for exact copyright notices.

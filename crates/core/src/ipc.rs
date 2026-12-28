@@ -62,6 +62,18 @@ pub enum ClientRequest {
         sort_order: SortOrder,
         omit_patterns: Vec<String>,
     },
+    FolderChildCount {
+        req_id: u64,
+        drive: u8,
+        entry_idx: u32,
+        index_gen: u64,
+    },
+    ExportQuery {
+        text: String,
+        filter: FilterKind,
+        omit_patterns: Vec<String>,
+        max_rows: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +100,18 @@ pub enum ServiceEvent {
     },
     Error {
         message: String,
+    },
+    FolderChildCountReply {
+        req_id: u64,
+        drive: u8,
+        entry_idx: u32,
+        index_gen: u64,
+        files: u64,
+        dirs: u64,
+    },
+    ExportChunk {
+        rows: Vec<ResultRow>,
+        done: bool,
     },
 }
 

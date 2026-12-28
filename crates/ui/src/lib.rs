@@ -1,5 +1,9 @@
 pub mod config;
+pub mod export;
+pub mod folder_tree;
 pub mod format_helpers;
 pub mod i18n;
+pub mod metadata;
+pub mod quicklook;
 pub mod shortcuts;
 pub mod state;

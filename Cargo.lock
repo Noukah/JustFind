@@ -222,6 +222,7 @@ dependencies = [
  "toml",
  "tray-icon",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

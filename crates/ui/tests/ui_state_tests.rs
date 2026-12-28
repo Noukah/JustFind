@@ -165,7 +165,7 @@ fn i18n_bcp47_detection() {
 fn unified_shortcuts_table_and_text_editing() {
     use desktop_search_ui::shortcuts::{resolve_shortcut, KeyEvent, LogicalKey as K, ShortcutCommand as C};
 
-    let primary = |key| KeyEvent { key, primary: true, word_mod: true, shift: false };
+    let primary = |key| KeyEvent { key, primary: true, word_mod: true, shift: false, alt: false };
     assert_eq!(resolve_shortcut(primary(K::Char('S'))), Some(C::SelectAll));
     assert_eq!(resolve_shortcut(primary(K::Char('A'))), Some(C::SelectAll));
     assert_eq!(resolve_shortcut(primary(K::Char('C'))), Some(C::Copy));
@@ -178,23 +178,47 @@ fn unified_shortcuts_table_and_text_editing() {
     assert_eq!(resolve_shortcut(primary(K::Home)), Some(C::JumpToStart));
     assert_eq!(resolve_shortcut(primary(K::End)), Some(C::JumpToEnd));
     assert_eq!(
-        resolve_shortcut(KeyEvent { key: K::Char('C'), primary: true, word_mod: true, shift: true }),
+        resolve_shortcut(KeyEvent { key: K::Char('C'), primary: true, word_mod: true, shift: true, alt: false }),
         Some(C::CopySelectedPath)
     );
     assert_eq!(
-        resolve_shortcut(KeyEvent { key: K::Backspace, primary: false, word_mod: true, shift: false }),
+        resolve_shortcut(KeyEvent { key: K::Char('A'), primary: true, word_mod: true, shift: true, alt: false }),
+        Some(C::SelectAllRows)
+    );
+    assert_eq!(
+        resolve_shortcut(KeyEvent { key: K::Up, primary: false, word_mod: false, shift: true, alt: false }),
+        Some(C::ExtendSelection(-1))
+    );
+    assert_eq!(
+        resolve_shortcut(KeyEvent { key: K::Down, primary: false, word_mod: false, shift: true, alt: false }),
+        Some(C::ExtendSelection(1))
+    );
+    assert_eq!(
+        resolve_shortcut(KeyEvent { key: K::Down, primary: false, word_mod: false, shift: false, alt: true }),
+        Some(C::OpenHistory)
+    );
+    assert_eq!(
+        resolve_shortcut(KeyEvent { key: K::Right, primary: false, word_mod: false, shift: false, alt: true }),
+        None
+    );
+    assert_eq!(
+        resolve_shortcut(KeyEvent { key: K::Left, primary: false, word_mod: false, shift: false, alt: true }),
+        None
+    );
+    assert_eq!(
+        resolve_shortcut(KeyEvent { key: K::Backspace, primary: false, word_mod: true, shift: false, alt: false }),
         Some(C::DeleteWordBack)
     );
     assert_eq!(
-        resolve_shortcut(KeyEvent { key: K::F10, primary: false, word_mod: false, shift: true }),
+        resolve_shortcut(KeyEvent { key: K::F10, primary: false, word_mod: false, shift: true, alt: false }),
         Some(C::OpenContextMenu)
     );
     assert_eq!(
-        resolve_shortcut(KeyEvent { key: K::F5, primary: false, word_mod: false, shift: false }),
+        resolve_shortcut(KeyEvent { key: K::F5, primary: false, word_mod: false, shift: false, alt: false }),
         Some(C::RescanIndex)
     );
     assert_eq!(
-        resolve_shortcut(KeyEvent { key: K::F11, primary: false, word_mod: false, shift: false }),
+        resolve_shortcut(KeyEvent { key: K::F11, primary: false, word_mod: false, shift: false, alt: false }),
         Some(C::ToggleMaximize)
     );
 
@@ -413,6 +437,7 @@ fn multivolume_scan_progress_open_in_main_and_highlight_skips_path_tokens() {
             primary: true,
             word_mod: true,
             shift: true,
+            alt: false,
         }),
         Some(C::OpenInMain)
     );
@@ -492,4 +517,208 @@ fn main_window_geometry_roundtrip_and_defaults() {
     assert_eq!(TableColumn::Type.sort_column(), SortColumn::Type);
     assert_eq!(TableColumn::Size.sort_column(), SortColumn::Size);
     assert_eq!(TableColumn::Modified.sort_column(), SortColumn::Modified);
+}
+
+#[test]
+fn quicklook_pipe_formatting_and_v12_config_defaults() {
+    use desktop_search_ui::quicklook::{format_pipe_message, format_pipe_name, QuickLookCommand};
+
+    assert_eq!(
+        format_pipe_name("S-1-5-21-100"),
+        r"\\.\pipe\QuickLook.App.Pipe.S-1-5-21-100"
+    );
+    assert_eq!(
+        format_pipe_message(QuickLookCommand::Toggle, r"C:\Docs\foto.png"),
+        "QuickLook.App.PipeMessages.Toggle|C:\\Docs\\foto.png\n"
+    );
+    assert_eq!(
+        format_pipe_message(QuickLookCommand::Switch, r"D:\Música\track.mp3"),
+        "QuickLook.App.PipeMessages.Switch|D:\\Música\\track.mp3\n"
+    );
+
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("v11_legacy.toml");
+    std::fs::write(&cfg_path, "language = \"Es\"\n").unwrap();
+    let loaded = AppConfig::load_from(&cfg_path);
+    assert_eq!(loaded.preview_hotkey.display_label(), "Ctrl+Space");
+    assert!(loaded.preview_follow_selection);
+}
+
+#[test]
+fn preview_session_resets_when_floating_bar_hides() {
+    let mut st = AppState::new(WindowMode::FloatingBar);
+    st.focused = true;
+    st.query = "reporte".into();
+    st.preview_session_active = true;
+
+    // Escape hides FloatingBar and resets preview session
+    assert_eq!(st.on_escape(), UiAction::HideWindow);
+    assert_eq!(st.mode, WindowMode::Hidden);
+    assert!(!st.preview_session_active);
+
+    // Global hotkey hiding focused FloatingBar resets preview session
+    st.mode = WindowMode::FloatingBar;
+    st.focused = true;
+    st.preview_session_active = true;
+    assert_eq!(st.on_global_hotkey(), UiAction::HideWindow);
+    assert!(!st.preview_session_active);
+
+    // Focus lost on empty FloatingBar hides and resets preview session
+    st.mode = WindowMode::FloatingBar;
+    st.query.clear();
+    st.preview_session_active = true;
+    assert_eq!(st.on_focus_lost(), UiAction::HideWindow);
+    assert!(!st.preview_session_active);
+
+    // Successful launch from FloatingBar hides and resets preview session
+    st.mode = WindowMode::FloatingBar;
+    st.query = "a".into();
+    st.preview_session_active = true;
+    assert_eq!(st.on_launch_result(true, None), UiAction::HideWindow);
+    assert!(!st.preview_session_active);
+}
+
+#[test]
+fn folder_tree_projection_and_count_cache_cap() {
+    use desktop_search_ui::folder_tree::{project_rows, DisplayRow, ExpandedFolder, InlineChildRow};
+    use desktop_search_ui::metadata::FileMeta;
+    use desktop_search_ui::state::MAX_FOLDER_COUNT_CACHE;
+
+    let rows = vec![
+        ResultRow { drive: b'C', entry_idx: 1, name: "Docs".into(), parent_path: r"C:\".into(), is_dir: true },
+        ResultRow { drive: b'C', entry_idx: 2, name: "other.txt".into(), parent_path: r"C:\".into(), is_dir: false },
+    ];
+    let exp = ExpandedFolder {
+        origin_full_path: r"C:\Docs".into(),
+        parent_full_path: r"C:\Docs".into(),
+        parent_stack: Vec::new(),
+        children: vec![
+            InlineChildRow { name: "a.pdf".into(), full_path: r"C:\Docs\a.pdf".into(), is_dir: false, meta: FileMeta::default() },
+            InlineChildRow { name: "b.pdf".into(), full_path: r"C:\Docs\b.pdf".into(), is_dir: false, meta: FileMeta::default() },
+        ],
+        has_more: true,
+        error_msg: None,
+        selected_child: Some(0),
+        inline_scroll: 0,
+    };
+    let proj = project_rows(&rows, Some(&exp), 10);
+    assert!(matches!(proj[0], DisplayRow::Result { row_idx: 0, .. }));
+    assert!(matches!(proj[1], DisplayRow::InlineChild { child_idx: 0, .. }));
+    assert!(matches!(proj[2], DisplayRow::InlineChild { child_idx: 1, .. }));
+    assert!(matches!(proj[3], DisplayRow::InlineOverflow { .. }));
+    assert!(matches!(proj[4], DisplayRow::Result { row_idx: 1, .. }));
+
+    // Nested subfolder keeps anchored under origin_full_path and renders InlineBack row
+    let nested = ExpandedFolder {
+        origin_full_path: r"C:\Docs".into(),
+        parent_full_path: r"C:\Docs\Sub".into(),
+        parent_stack: vec![r"C:\Docs".into()],
+        children: vec![
+            InlineChildRow { name: "deep.txt".into(), full_path: r"C:\Docs\Sub\deep.txt".into(), is_dir: false, meta: FileMeta::default() },
+        ],
+        has_more: false,
+        error_msg: None,
+        selected_child: Some(0),
+        inline_scroll: 0,
+    };
+    let nproj = project_rows(&rows, Some(&nested), 9);
+    assert!(matches!(nproj[0], DisplayRow::Result { row_idx: 0, .. }));
+    assert!(matches!(nproj[1], DisplayRow::InlineBack { label: "Sub" }));
+    assert!(matches!(nproj[2], DisplayRow::InlineChild { child_idx: 0, .. }));
+    assert!(matches!(nproj[3], DisplayRow::Result { row_idx: 1, .. }));
+
+    let mut st = AppState::new(WindowMode::MainWindow);
+    st.index_gen = 5;
+    assert!(!st.insert_folder_count(b'C', 1, 4, 1, 0)); // stale gen rejected
+    for i in 0..MAX_FOLDER_COUNT_CACHE {
+        assert!(st.insert_folder_count(b'C', i as u32, 5, i as u64, 0));
+    }
+    assert_eq!(st.folder_counts.len(), MAX_FOLDER_COUNT_CACHE);
+    // Inserting 65th clears cache before inserting
+    assert!(st.insert_folder_count(b'C', 999, 5, 10, 2));
+    assert_eq!(st.folder_counts.len(), 1);
+}
+
+#[test]
+fn multiselect_history_path_highlight_and_export_helpers() {
+    use desktop_search_ui::config::{QueryHistory, MAX_RECENT_QUERIES};
+    use desktop_search_ui::export::{csv_escape, write_rows_csv, write_rows_txt};
+    use desktop_search_ui::format_helpers::find_path_match_ranges;
+
+    // Multi-select survives scroll and supports toggle, range, and select-all
+    let mut st = AppState::new(WindowMode::MainWindow);
+    st.rows = vec![
+        ResultRow { drive: b'C', entry_idx: 1, name: "a.txt".into(), parent_path: r"C:\D".into(), is_dir: false },
+        ResultRow { drive: b'C', entry_idx: 2, name: "b.txt".into(), parent_path: r"C:\D".into(), is_dir: false },
+        ResultRow { drive: b'C', entry_idx: 3, name: "c.txt".into(), parent_path: r"C:\D".into(), is_dir: false },
+    ];
+    st.select_single_path(r"C:\D\a.txt".into(), Some(0));
+    st.select_range_rows(2);
+    assert_eq!(st.selected_paths.len(), 3);
+    st.scroll_offset = 10;
+    assert_eq!(st.selected_paths.len(), 3); // survives scroll
+    st.toggle_select_path(r"C:\D\b.txt".into(), Some(1));
+    assert_eq!(st.selected_paths.len(), 2);
+    st.select_all_loaded_rows();
+    assert_eq!(st.selected_paths.len(), 3);
+
+    // QueryHistory LRU deduplication, cap at 25, roundtrip, and Escape priority in FloatingBar
+    let dir = tempdir().unwrap();
+    let h_path = dir.path().join("history.txt");
+    let mut hist = QueryHistory::default();
+    for i in 0..30 {
+        hist.push(&format!("q{i}"));
+    }
+    assert_eq!(hist.entries.len(), MAX_RECENT_QUERIES);
+    assert_eq!(hist.entries[0], "q29");
+    hist.push("Q20");
+    assert_eq!(hist.entries[0], "Q20");
+    assert_eq!(hist.entries.len(), MAX_RECENT_QUERIES);
+    hist.save_to(&h_path).unwrap();
+    assert_eq!(QueryHistory::load_from(&h_path), hist);
+
+    let mut fst = AppState::new(WindowMode::FloatingBar);
+    fst.rows = st.rows.clone();
+    fst.select_range_from_anchor(0, 2);
+    assert_eq!(fst.selected_paths.len(), 3);
+    assert_eq!(fst.on_escape(), UiAction::None); // Escape clears multi-select before hiding FloatingBar
+    assert!(fst.selected_paths.is_empty());
+    assert_eq!(fst.mode, WindowMode::FloatingBar);
+    fst.history = hist;
+    assert!(fst.open_history());
+    assert_eq!(fst.on_escape(), UiAction::None); // Escape closes history before hiding FloatingBar
+    assert!(!fst.history_open);
+    assert_eq!(fst.mode, WindowMode::FloatingBar);
+
+    // find_path_match_ranges respects quotes, accents, drive, and negation
+    let r1 = find_path_match_ranges(r"C:\Program Files\App", r#""C:\Program Files""#);
+    assert_eq!(r1, vec![(0, 16)]);
+    let r2 = find_path_match_ranges(r"D:\Imágenes\Cámara", "imagenes/camara");
+    assert_eq!(r2.len(), 1);
+    assert_eq!(&r"D:\Imágenes\Cámara"[r2[0].0..r2[0].1], r"Imágenes\Cámara");
+    assert!(find_path_match_ranges(r"C:\Docs\a", "!path:Docs").is_empty());
+
+    // CSV/TXT export escaping and UTF-8 BOM
+    assert_eq!(csv_escape("plain"), "plain");
+    assert_eq!(csv_escape("a,b\"c"), "\"a,b\"\"c\"");
+    let exp_rows = vec![ResultRow {
+        drive: b'C',
+        entry_idx: 1,
+        name: "niño, \"final\".txt".into(),
+        parent_path: r"C:\Docs".into(),
+        is_dir: false,
+    }];
+    let mut csv_buf = Vec::new();
+    write_rows_csv(&mut csv_buf, &exp_rows, true, true).unwrap();
+    assert!(csv_buf.starts_with(b"\xEF\xBB\xBF"));
+    let csv_str = String::from_utf8(csv_buf[3..].to_vec()).unwrap();
+    assert!(csv_str.starts_with("Nombre,Ubicacion,Tipo,RutaCompleta\r\n"));
+    assert!(csv_str.contains("\"niño, \"\"final\"\".txt\""));
+
+    let mut txt_buf = Vec::new();
+    write_rows_txt(&mut txt_buf, &exp_rows).unwrap();
+    assert_eq!(
+        String::from_utf8(txt_buf).unwrap(),
+        "C:\\Docs\\niño, \"final\".txt\r\n"
+    );
 }

@@ -186,23 +186,8 @@ fn query_file_meta(path: &str) -> Option<FileMeta> {
             &mut data as *mut _ as *mut _,
         )
         .ok()?;
-        let mut utc = SYSTEMTIME::default();
-        FileTimeToSystemTime(&data.ftLastWriteTime, &mut utc).ok()?;
-        let mut local = SYSTEMTIME::default();
-        if SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
-            local = utc;
-        }
-        let modified = format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}",
-            local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
-        );
-        let created = format_filetime(&data.ftCreationTime).unwrap_or_else(|| "—".to_string());
-        let ft_raw = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
-            | (data.ftLastWriteTime.dwLowDateTime as u64);
-        const WIN_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
-        let modified_unix = ft_raw
-            .checked_sub(WIN_TO_UNIX_EPOCH_100NS)
-            .map(|d| (d / 10_000_000) as i64);
+        let (modified, modified_unix) = filetime_to_local_str_and_unix(data.ftLastWriteTime);
+        let (created, _) = filetime_to_local_str_and_unix(data.ftCreationTime);
         let is_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
         let size_bytes = if is_dir {
             None
@@ -219,17 +204,29 @@ fn query_file_meta(path: &str) -> Option<FileMeta> {
     }
 }
 
-fn format_filetime(ft: &windows::Win32::Foundation::FILETIME) -> Option<String> {
-    unsafe {
+/// Converts a Win32 `FILETIME` into a local `"YYYY-MM-DD HH:MM"` string and Unix seconds.
+pub fn filetime_to_local_str_and_unix(
+    ft: windows::Win32::Foundation::FILETIME,
+) -> (String, Option<i64>) {
+    let ft_raw = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    const WIN_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+    let unix = ft_raw
+        .checked_sub(WIN_TO_UNIX_EPOCH_100NS)
+        .map(|d| (d / 10_000_000) as i64);
+    let formatted = unsafe {
         let mut utc = SYSTEMTIME::default();
-        FileTimeToSystemTime(ft, &mut utc).ok()?;
-        let mut local = SYSTEMTIME::default();
-        if SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
-            local = utc;
+        if FileTimeToSystemTime(&ft, &mut utc).is_ok() {
+            let mut local = SYSTEMTIME::default();
+            if SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
+                local = utc;
+            }
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+            )
+        } else {
+            "—".to_string()
         }
-        Some(format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}",
-            local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
-        ))
-    }
+    };
+    (formatted, unix)
 }

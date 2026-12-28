@@ -17,7 +17,8 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
-    ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
@@ -38,13 +39,13 @@ fn to_wide(s: &str) -> Vec<u16> {
 
 pub struct ServerContext {
     pub store: Arc<RwLock<MultiVolumeStore>>,
-    pub active_gen: Arc<AtomicU64>,
     pub stop: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
     pub rescan_cooldown: Duration,
     last_rescan: Mutex<Option<Instant>>,
     rescan_callback: Arc<dyn Fn() + Send + Sync>,
-    clients: Mutex<Vec<std::sync::mpsc::Sender<ServiceEvent>>>,
+    next_client_id: AtomicU64,
+    clients: Mutex<Vec<(u64, std::sync::mpsc::Sender<ServiceEvent>)>>,
 }
 
 impl ServerContext {
@@ -56,19 +57,19 @@ impl ServerContext {
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
-            active_gen: Arc::new(AtomicU64::new(0)),
             stop,
             paused: Arc::new(AtomicBool::new(false)),
             rescan_cooldown,
             last_rescan: Mutex::new(None),
             rescan_callback,
+            next_client_id: AtomicU64::new(1),
             clients: Mutex::new(Vec::new()),
         })
     }
 
     pub fn broadcast(&self, ev: ServiceEvent) {
         let mut clients = self.clients.lock().unwrap();
-        clients.retain(|tx| tx.send(ev.clone()).is_ok());
+        clients.retain(|(_, tx)| tx.send(ev.clone()).is_ok());
     }
 
     pub fn try_trigger_rescan(&self) -> Result<(), String> {
@@ -92,7 +93,7 @@ impl ServerContext {
         Ok(())
     }
 
-    pub fn handle_request(&self, req: ClientRequest) -> Option<ServiceEvent> {
+    pub fn handle_request(&self, req: ClientRequest, active_gen: &AtomicU64) -> Option<ServiceEvent> {
         match req {
             ClientRequest::Status => {
                 let s = self.store.read().unwrap();
@@ -137,7 +138,7 @@ impl ServerContext {
                 sort_order,
                 omit_patterns,
             } => {
-                self.active_gen.store(gen_id, Ordering::Relaxed);
+                active_gen.store(gen_id, Ordering::Relaxed);
                 let s = self.store.read().unwrap();
                 s.query(
                     &text,
@@ -148,7 +149,7 @@ impl ServerContext {
                     offset,
                     limit,
                     gen_id,
-                    &self.active_gen,
+                    active_gen,
                 )
                 .map(|(total_matches, rows)| ServiceEvent::QueryResult {
                     gen_id,
@@ -156,6 +157,24 @@ impl ServerContext {
                     rows,
                 })
             }
+            ClientRequest::FolderChildCount {
+                req_id,
+                drive,
+                entry_idx,
+                index_gen,
+            } => {
+                let s = self.store.read().unwrap();
+                s.count_folder_children(drive, entry_idx, index_gen)
+                    .map(|(files, dirs)| ServiceEvent::FolderChildCountReply {
+                        req_id,
+                        drive,
+                        entry_idx,
+                        index_gen,
+                        files,
+                        dirs,
+                    })
+            }
+            ClientRequest::ExportQuery { .. } => None,
         }
     }
 }
@@ -386,9 +405,11 @@ pub fn run_pipe_server(
 }
 
 fn handle_client(pipe: PipeHandle, ctx: Arc<ServerContext>) {
+    let client_id = ctx.next_client_id.fetch_add(1, Ordering::Relaxed);
+    let active_gen = AtomicU64::new(0);
     let (tx, rx) = std::sync::mpsc::channel::<ServiceEvent>();
     {
-        ctx.clients.lock().unwrap().push(tx.clone());
+        ctx.clients.lock().unwrap().push((client_id, tx.clone()));
     }
 
     let raw_handle = pipe.0 .0 as usize;
@@ -432,13 +453,52 @@ fn handle_client(pipe: PipeHandle, ctx: Arc<ServerContext>) {
                 break;
             }
         };
-        if let Some(reply) = ctx.handle_request(req) {
+        if let ClientRequest::ExportQuery {
+            text,
+            filter,
+            omit_patterns,
+            max_rows,
+        } = req
+        {
+            // Detach from broadcasts and join writer thread before streaming directly on the pipe.
+            ctx.clients.lock().unwrap().retain(|(id, _)| *id != client_id);
+            drop(tx);
+            let _ = writer_thread.join();
+
+            let mut write_ok = true;
+            {
+                let s = ctx.store.read().unwrap();
+                s.export_query(&text, filter, &omit_patterns, max_rows, &ctx.stop, |rows| {
+                    if let Ok(frame) = encode_frame(&ServiceEvent::ExportChunk { rows, done: false }) {
+                        if write_all_overlapped(pipe.0, &frame).is_err() {
+                            write_ok = false;
+                            return false;
+                        }
+                    }
+                    true
+                });
+            }
+            if write_ok {
+                if let Ok(frame) =
+                    encode_frame(&ServiceEvent::ExportChunk { rows: Vec::new(), done: true })
+                {
+                    let _ = write_all_overlapped(pipe.0, &frame);
+                }
+                unsafe {
+                    let _ = FlushFileBuffers(pipe.0);
+                }
+            }
+            drop(pipe);
+            return;
+        }
+        if let Some(reply) = ctx.handle_request(req, &active_gen) {
             if tx.send(reply).is_err() {
                 break;
             }
         }
     }
 
+    ctx.clients.lock().unwrap().retain(|(id, _)| *id != client_id);
     drop(tx);
     let _ = writer_thread.join();
     drop(pipe);

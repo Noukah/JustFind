@@ -547,3 +547,56 @@ fn diacritic_folding_wildcard_fast_path_and_multi_token_relevance() {
     assert_eq!(first_sort_key("2.txt"), first_sort_key("10.txt"));
     assert!(first_sort_key("alpha") < first_sort_key("beta"));
 }
+
+#[test]
+fn ipc_v13_v14_roundtrip_folder_count_and_export() {
+    let req_fc = ClientRequest::FolderChildCount {
+        req_id: 42,
+        drive: b'C',
+        entry_idx: 123,
+        index_gen: 7,
+    };
+    let mut buf = Vec::new();
+    write_frame(&mut buf, &req_fc).unwrap();
+    let decoded_req: ClientRequest = read_frame(&mut Cursor::new(&buf)).unwrap();
+    assert_eq!(decoded_req, req_fc);
+
+    let ev_fc = ServiceEvent::FolderChildCountReply {
+        req_id: 42,
+        drive: b'C',
+        entry_idx: 123,
+        index_gen: 7,
+        files: 19,
+        dirs: 4,
+    };
+    buf.clear();
+    write_frame(&mut buf, &ev_fc).unwrap();
+    let decoded_ev: ServiceEvent = read_frame(&mut Cursor::new(&buf)).unwrap();
+    assert_eq!(decoded_ev, ev_fc);
+
+    let req_ex = ClientRequest::ExportQuery {
+        text: "docs/contrato .pdf".into(),
+        filter: FilterKind::Documents,
+        omit_patterns: vec!["$Recycle.Bin".into()],
+        max_rows: 100_000,
+    };
+    buf.clear();
+    write_frame(&mut buf, &req_ex).unwrap();
+    let decoded_ex: ClientRequest = read_frame(&mut Cursor::new(&buf)).unwrap();
+    assert_eq!(decoded_ex, req_ex);
+
+    let ev_ex = ServiceEvent::ExportChunk {
+        rows: vec![ResultRow {
+            drive: b'D',
+            entry_idx: 5,
+            name: "contrato.pdf".into(),
+            parent_path: r"D:\Docs".into(),
+            is_dir: false,
+        }],
+        done: false,
+    };
+    buf.clear();
+    write_frame(&mut buf, &ev_ex).unwrap();
+    let decoded_chunk: ServiceEvent = read_frame(&mut Cursor::new(&buf)).unwrap();
+    assert_eq!(decoded_chunk, ev_ex);
+}

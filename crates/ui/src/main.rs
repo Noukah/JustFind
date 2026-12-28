@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod color_picker;
+mod dnd;
 mod icons;
-mod metadata;
 mod pipe_client;
 mod renderer;
 mod shell_win32;
@@ -10,21 +10,28 @@ mod vsync;
 
 use file_index_core::ipc::{ClientRequest, FilterKind, ServiceEvent, SortColumn, SortOrder};
 use desktop_search_ui::config::{
-    hex_to_hsv, hsv_to_hex, AppConfig, HotkeyConfig, TableColumn, ThemePreset,
+    hex_to_hsv, hsv_to_hex, AppConfig, HotkeyConfig, QueryHistory, TableColumn, ThemePreset,
+};
+use desktop_search_ui::export::{spawn_export_job, ExportFormat, ExportSlot, WM_EXPORT_DONE};
+use desktop_search_ui::folder_tree::{
+    FolderLoadResult, FolderTreeLoader, DEFAULT_INLINE_VISIBLE, WM_FOLDER_TREE_READY,
 };
 use desktop_search_ui::i18n::{resolve_strings, Strings};
+use desktop_search_ui::metadata::{MetadataCache, WM_METADATA_READY};
+use desktop_search_ui::quicklook::{QuickLookClient, QuickLookCommand, WM_QUICKLOOK_STATUS};
 use desktop_search_ui::shortcuts::{resolve_shortcut, KeyEvent, LogicalKey, ShortcutCommand};
 use desktop_search_ui::state::{
-    join_row_path, AppState, FloatingEntranceStyle, RowActionFocus, UiAction, WindowMode,
-    FLOATING_MAX_ROWS, FLOATING_W,
+    join_row_path, AppState, FloatingEntranceStyle, HotkeySlot, RowActionFocus, UiAction,
+    WindowMode, FLOATING_MAX_ROWS, FLOATING_W, MAX_MULTI_SELECT,
 };
-use metadata::{MetadataCache, WM_METADATA_READY};
 use pipe_client::{PipeClient, PipeMsg, WM_PIPE_EVENT};
-use renderer::{default_main_size, HitTarget, Renderer};
+use renderer::{default_main_size, HitTarget, Renderer, SETTINGS_CONTENT_H};
 use vsync::{VsyncPacer, WM_VSYNC_TICK};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -33,6 +40,7 @@ use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARA
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -48,10 +56,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_DBLCLKS, HTBOTTOMRIGHT, HWND_BROADCAST, IDC_ARROW, IDC_SIZEWE, MINMAXINFO, MSG,
-    SC_MAXIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SM_CXSCREEN,
-    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    CS_DBLCLKS, HTBOTTOMRIGHT, HWND_BROADCAST, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
+    IDC_SIZEWE, MINMAXINFO, MSG, SC_MAXIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SIZE_MINIMIZED,
+    SIZE_RESTORED, SM_CXDRAG, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYDRAG, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS,
     WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_USER, WNDCLASSW,
@@ -63,7 +71,10 @@ const WM_TRAY_WAKE: u32 = WM_USER + 4;
 const CARET_TIMER_ID: usize = 2;
 const REFRESH_TIMER_ID: usize = 3;
 const META_TIMER_ID: usize = 4;
-const COPY_TOAST_TIMER_ID: usize = 5;
+const TOAST_TIMER_ID: usize = 5;
+const QUICKLOOK_SWITCH_TIMER_ID: usize = 6;
+const FOLDER_COUNT_TIMER_ID: usize = 7;
+const DRAG_AUTOSCROLL_TIMER_ID: usize = 8;
 
 struct UiRuntime {
     hwnd: HWND,
@@ -75,28 +86,48 @@ struct UiRuntime {
     floating_y: i32,
     hover: HitTarget,
     dragging_scrollbar: bool,
+    dragging_inline_scrollbar: bool,
     dragging_h_scrollbar: bool,
     dragging_col_div: Option<usize>,
     drag_col_header: Option<(TableColumn, f32)>,
     drag_col_reordering: bool,
     dragging_sv_pad: bool,
     dragging_hue_bar: bool,
+    last_mouse_dip: (f32, f32),
+    drag_pending: Option<(i32, i32, Vec<String>)>,
+    drag_select_anchor: Option<u32>,
+    drag_selected_by_idx: BTreeMap<u32, String>,
+    drag_autoscroll_dir: i8,
+    drag_autoscroll_ms: u32,
+    deferred_collapse_row: Option<(usize, String)>,
+    ole_initialized: bool,
     wheel_accum: i32,
     query_in_flight: bool,
+    in_flight_query_offset: u32,
+    rows_offset: u32,
     pending_scroll_query: bool,
     dirty_index_refresh: bool,
     pending_total_entries: Option<u64>,
     last_user_activity: Instant,
-    copy_toast_until: Option<Instant>,
+    status_toast: Option<(String, Instant)>,
+    settings_scroll: f32,
+    suppress_next_char: bool,
+    suppress_next_syschar: bool,
     anim_last_tick: Option<Instant>,
     suppress_focus_loss: bool,
     restore_msg: u32,
     config_path: PathBuf,
+    history_path: PathBuf,
     config: AppConfig,
     strings: &'static Strings,
     state: AppState,
     renderer: Renderer,
     pipe: PipeClient,
+    quicklook: QuickLookClient,
+    folder_loader: FolderTreeLoader,
+    tree_req_id: u64,
+    export_in_progress: bool,
+    export_result: ExportSlot,
     meta: MetadataCache,
     vsync: VsyncPacer,
     _tray: Option<TrayIcon>,
@@ -116,24 +147,418 @@ impl UiRuntime {
         self.dpi / 96.0
     }
 
-    fn is_copy_toast_active(&self) -> bool {
-        self.copy_toast_until
-            .map(|until| Instant::now() < until)
-            .unwrap_or(false)
+    fn show_toast(&mut self, msg: String, ms: u64) {
+        self.status_toast = Some((msg, Instant::now() + Duration::from_millis(ms)));
+        unsafe {
+            SetTimer(self.hwnd, TOAST_TIMER_ID, ms.saturating_add(50) as u32, None);
+        }
+        self.invalidate();
     }
 
     fn trigger_copy_toast(&mut self) {
-        self.copy_toast_until = Some(Instant::now() + Duration::from_millis(1600));
-        unsafe {
-            SetTimer(self.hwnd, COPY_TOAST_TIMER_ID, 1650, None);
+        self.show_toast(self.strings.float_copied.to_string(), 1600);
+    }
+
+    fn schedule_quicklook_switch(&self) {
+        if self.state.preview_session_active
+            && self.config.preview_follow_selection
+            && !(self.state.mode == WindowMode::FloatingBar && self.state.query.is_empty())
+        {
+            unsafe {
+                SetTimer(self.hwnd, QUICKLOOK_SWITCH_TIMER_ID, 50, None);
+            }
         }
-        self.invalidate();
+    }
+
+    fn trigger_quicklook_toggle(&mut self) {
+        if self.state.mode == WindowMode::FloatingBar && self.state.query.is_empty() {
+            return;
+        }
+        let paths = self.state.active_selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        if self.state.mode == WindowMode::FloatingBar {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.floating_hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+        self.state.preview_session_active = !self.state.preview_session_active;
+        if !self.state.preview_session_active {
+            unsafe {
+                let _ = KillTimer(self.hwnd, QUICKLOOK_SWITCH_TIMER_ID);
+            }
+        }
+        self.quicklook.send_paths(QuickLookCommand::Toggle, paths);
+    }
+
+    fn record_history(&mut self) {
+        if self.state.history.push(&self.state.query) {
+            let _ = self.state.history.save_to(&self.history_path);
+        }
+    }
+
+    fn schedule_folder_count(&self) {
+        if self.state.mode == WindowMode::Hidden || !self.state.connected {
+            return;
+        }
+        if let Some(row) = self.state.rows.get(self.state.selected_row) {
+            if row.is_dir && self.state.get_folder_count(row).is_none() {
+                unsafe {
+                    SetTimer(self.hwnd, FOLDER_COUNT_TIMER_ID, 100, None);
+                }
+            }
+        }
+    }
+
+    fn request_folder_count_now(&mut self) {
+        if !self.state.connected {
+            return;
+        }
+        if let Some(row) = self.state.rows.get(self.state.selected_row) {
+            if row.is_dir && self.state.get_folder_count(row).is_none() {
+                self.state.folder_count_req_id += 1;
+                self.pipe.send(ClientRequest::FolderChildCount {
+                    req_id: self.state.folder_count_req_id,
+                    drive: row.drive,
+                    entry_idx: row.entry_idx,
+                    index_gen: self.state.index_gen,
+                });
+            }
+        }
+    }
+
+    fn toggle_folder_expand(&mut self, row_idx: usize) {
+        if self.state.mode != WindowMode::MainWindow {
+            return;
+        }
+        let Some(row) = self.state.rows.get(row_idx) else {
+            return;
+        };
+        if !row.is_dir {
+            return;
+        }
+        let full = join_row_path(row);
+        if self
+            .state
+            .expanded_folder
+            .as_ref()
+            .is_some_and(|e| e.origin_full_path.eq_ignore_ascii_case(&full))
+        {
+            self.state.expanded_folder = None;
+            self.invalidate();
+            return;
+        }
+        self.tree_req_id += 1;
+        self.folder_loader.request(
+            self.tree_req_id,
+            full.clone(),
+            full,
+            Vec::new(),
+            self.strings.folder_access_denied.to_string(),
+        );
+    }
+
+    fn expand_folder_only(&mut self, row_idx: usize) {
+        if self.state.mode != WindowMode::MainWindow {
+            return;
+        }
+        let Some(row) = self.state.rows.get(row_idx) else {
+            return;
+        };
+        if !row.is_dir {
+            return;
+        }
+        let full = join_row_path(row);
+        if self
+            .state
+            .expanded_folder
+            .as_ref()
+            .is_some_and(|e| e.origin_full_path.eq_ignore_ascii_case(&full))
+        {
+            return;
+        }
+        self.tree_req_id += 1;
+        self.folder_loader.request(
+            self.tree_req_id,
+            full.clone(),
+            full,
+            Vec::new(),
+            self.strings.folder_access_denied.to_string(),
+        );
+    }
+
+    fn drill_into_subfolder(&mut self, child_idx: usize) {
+        let Some(exp) = self.state.expanded_folder.as_ref() else {
+            return;
+        };
+        let Some(child) = exp.children.get(child_idx) else {
+            return;
+        };
+        if !child.is_dir {
+            return;
+        }
+        let origin = exp.origin_full_path.clone();
+        let mut stack = exp.parent_stack.clone();
+        stack.push(exp.parent_full_path.clone());
+        let next_path = child.full_path.clone();
+        self.tree_req_id += 1;
+        self.folder_loader.request(
+            self.tree_req_id,
+            origin,
+            next_path,
+            stack,
+            self.strings.folder_access_denied.to_string(),
+        );
+    }
+
+    fn step_up_folder(&mut self) {
+        let Some(exp) = self.state.expanded_folder.as_ref() else {
+            return;
+        };
+        if exp.parent_stack.is_empty() {
+            self.state.expanded_folder = None;
+            self.schedule_folder_count();
+            self.invalidate();
+            return;
+        }
+        let origin = exp.origin_full_path.clone();
+        let mut stack = exp.parent_stack.clone();
+        let prev_path = stack.pop().unwrap_or_else(|| origin.clone());
+        self.tree_req_id += 1;
+        self.folder_loader.request(
+            self.tree_req_id,
+            origin,
+            prev_path,
+            stack,
+            self.strings.folder_access_denied.to_string(),
+        );
+    }
+
+    fn inline_scroll_to_dip_y(&mut self, dip_y: f32) {
+        let sb = self.renderer.inline_scrollbar;
+        if !sb.visible {
+            return;
+        }
+        let usable = (sb.track_h - sb.thumb_h).max(1.0);
+        let rel = (dip_y - sb.track_y - sb.thumb_h * 0.5).clamp(0.0, usable);
+        let frac = rel / usable;
+        let max_vis = self.renderer.last_max_inline_visible.max(1);
+        if let Some(exp) = self.state.expanded_folder.as_mut() {
+            let max_sc = exp.max_inline_scroll(max_vis);
+            let next = (frac * max_sc as f32).round().clamp(0.0, max_sc as f32) as usize;
+            if next != exp.inline_scroll {
+                exp.inline_scroll = next;
+                self.invalidate();
+            }
+        }
+    }
+
+    fn drag_autoscroll_step(&self, dip_y: f32) -> (i8, u32) {
+        let bounds = &self.renderer.row_hit_bounds;
+        let (Some(&(_, top, _)), Some(&(_, _, bot))) = (bounds.first(), bounds.last()) else {
+            return (0, 0);
+        };
+        let zone = if self.state.mode == WindowMode::FloatingBar {
+            36.0
+        } else {
+            32.0
+        };
+        if dip_y <= top + zone {
+            let ms = if dip_y < top - 18.0 {
+                45
+            } else if dip_y < top {
+                75
+            } else {
+                130
+            };
+            (-1, ms)
+        } else if dip_y >= bot - zone {
+            let ms = if dip_y > bot + 18.0 {
+                45
+            } else if dip_y > bot {
+                75
+            } else {
+                130
+            };
+            (1, ms)
+        } else {
+            (0, 0)
+        }
+    }
+
+    fn update_drag_autoscroll_timer(&mut self, dip_y: f32) {
+        let (dir, ms) = if self.drag_select_anchor.is_some() {
+            self.drag_autoscroll_step(dip_y)
+        } else {
+            (0, 0)
+        };
+        if dir == 0 {
+            if self.drag_autoscroll_dir != 0 {
+                self.drag_autoscroll_dir = 0;
+                self.drag_autoscroll_ms = 0;
+                unsafe {
+                    let _ = KillTimer(self.hwnd, DRAG_AUTOSCROLL_TIMER_ID);
+                }
+            }
+        } else if dir != self.drag_autoscroll_dir || ms != self.drag_autoscroll_ms {
+            self.drag_autoscroll_dir = dir;
+            self.drag_autoscroll_ms = ms;
+            unsafe {
+                SetTimer(self.hwnd, DRAG_AUTOSCROLL_TIMER_ID, ms, None);
+            }
+        }
+    }
+
+    fn stop_drag_selection(&mut self) {
+        let had_anchor = self.drag_select_anchor.take().is_some();
+        self.drag_selected_by_idx.clear();
+        if self.drag_autoscroll_dir != 0 {
+            self.drag_autoscroll_dir = 0;
+            self.drag_autoscroll_ms = 0;
+            unsafe {
+                let _ = KillTimer(self.hwnd, DRAG_AUTOSCROLL_TIMER_ID);
+            }
+        }
+        if had_anchor {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    fn start_drag_selection(&mut self, local_idx: usize) {
+        let global_anchor = self.rows_offset.saturating_add(local_idx as u32);
+        self.drag_select_anchor = Some(global_anchor);
+        self.drag_selected_by_idx.clear();
+        if let Some(row) = self.state.rows.get(local_idx) {
+            self.drag_selected_by_idx
+                .insert(global_anchor, join_row_path(row));
+        }
+        self.drag_autoscroll_dir = 0;
+        self.drag_autoscroll_ms = 0;
+    }
+
+    fn sync_drag_selection_at_dip_y(&mut self, dip_y: f32) -> bool {
+        let Some(anchor) = self.drag_select_anchor else {
+            return false;
+        };
+        if self.state.rows.is_empty() {
+            return false;
+        }
+        let max_local = self.state.rows.len() - 1;
+        let local_idx = if self.drag_autoscroll_dir > 0
+            && self.rows_offset.saturating_add(self.state.rows.len() as u32) as u64
+                >= self.state.total_matches
+        {
+            max_local
+        } else {
+            let Some(idx) = self.row_idx_at_dip_y(dip_y) else {
+                return false;
+            };
+            idx.min(max_local)
+        };
+        let target = self.rows_offset.saturating_add(local_idx as u32);
+        let (lo, hi) = if anchor <= target {
+            (anchor, target)
+        } else {
+            (target, anchor)
+        };
+        let prev_row = self.state.selected_row;
+        let prev_count = self.state.selected_paths.len();
+
+        // Remove entries outside the current contiguous range if the user reversed direction.
+        self.drag_selected_by_idx.retain(|&g, _| g >= lo && g <= hi);
+        for (i, row) in self.state.rows.iter().enumerate() {
+            let g = self.rows_offset.saturating_add(i as u32);
+            if g >= lo
+                && g <= hi
+                && (self.drag_selected_by_idx.len() < MAX_MULTI_SELECT
+                    || self.drag_selected_by_idx.contains_key(&g))
+            {
+                self.drag_selected_by_idx.insert(g, join_row_path(row));
+            }
+        }
+        self.state.selected_paths.clear();
+        for path in self.drag_selected_by_idx.values().take(MAX_MULTI_SELECT) {
+            self.state.selected_paths.insert(path.clone());
+        }
+        self.state.selected_row = local_idx;
+        self.state.has_user_selection = true;
+        self.state.expanded_folder = None;
+        prev_row != local_idx || prev_count != self.state.selected_paths.len()
+    }
+
+    fn row_idx_at_dip_y(&self, dip_y: f32) -> Option<usize> {
+        let bounds = &self.renderer.row_hit_bounds;
+        if bounds.is_empty() {
+            return None;
+        }
+        for &(idx, top, bot) in bounds {
+            if dip_y >= top && dip_y < bot {
+                return Some(idx);
+            }
+        }
+        if let Some(&(first_idx, first_top, _)) = bounds.first() {
+            if dip_y < first_top {
+                return Some(first_idx);
+            }
+        }
+        if let Some(&(last_idx, _, last_bot)) = bounds.last() {
+            if dip_y >= last_bot {
+                return Some(last_idx);
+            }
+        }
+        None
+    }
+
+    fn start_export(&mut self, format: ExportFormat) {
+        if self.export_in_progress {
+            self.show_toast(self.strings.export_busy.to_string(), 2000);
+            return;
+        }
+        if !self.state.connected {
+            self.show_toast(self.strings.status_disconnected.to_string(), 2500);
+            return;
+        }
+        if self.state.total_matches == 0 && !self.state.query.is_empty() {
+            self.show_toast(self.strings.export_empty.to_string(), 2000);
+            return;
+        }
+        self.export_in_progress = true;
+        let omit_patterns = if self.config.omit_noisy_paths {
+            self.config.omission_patterns.clone()
+        } else {
+            Vec::new()
+        };
+        let is_es = self.strings.info_folder == "Carpeta";
+        spawn_export_job(
+            self.hwnd.0 as usize,
+            format,
+            self.state.query.clone(),
+            self.state.filter,
+            omit_patterns,
+            is_es,
+            Arc::clone(&self.export_result),
+        );
     }
 
     fn invalidate(&mut self) {
         if self.state.mode == WindowMode::FloatingBar {
             self.height_dip = self.state.anim_height;
-            let copied_toast = self.is_copy_toast_active();
+            let now = Instant::now();
+            let toast_text = self
+                .status_toast
+                .as_ref()
+                .and_then(|(m, u)| (now < *u).then_some(m.as_str()));
             self.renderer.paint_floating_layered(
                 self.floating_hwnd,
                 self.floating_x,
@@ -143,7 +568,7 @@ impl UiRuntime {
                 &self.config,
                 self.strings,
                 &self.meta,
-                copied_toast,
+                toast_text,
                 self.hover,
             );
         } else {
@@ -188,6 +613,7 @@ impl UiRuntime {
             Vec::new()
         };
         self.query_in_flight = true;
+        self.in_flight_query_offset = self.state.scroll_offset;
         self.pending_scroll_query = false;
         self.pipe.send(ClientRequest::Query {
             gen_id: self.state.query_gen,
@@ -281,57 +707,52 @@ impl UiRuntime {
         }
     }
 
-    fn set_capturing_hotkey(&mut self, capturing: bool) {
-        if self.state.capturing_hotkey == capturing {
+    fn set_capturing_hotkey(&mut self, slot: Option<HotkeySlot>) {
+        let prev = self.state.capturing_hotkey;
+        if prev == slot {
             return;
         }
-        self.state.capturing_hotkey = capturing;
-        if capturing {
-            self.state.capturing_open_main_hotkey = false;
-            shell_win32::unregister_global_hotkey(self.hwnd);
-        } else {
+        if prev == Some(HotkeySlot::GlobalFloating) {
             let _ = shell_win32::register_global_hotkey(self.hwnd, &self.config.hotkey);
         }
-        self.invalidate();
-    }
-
-    fn set_capturing_open_main_hotkey(&mut self, capturing: bool) {
-        if self.state.capturing_open_main_hotkey == capturing {
-            return;
+        self.state.capturing_hotkey = slot;
+        if slot == Some(HotkeySlot::GlobalFloating) {
+            shell_win32::unregister_global_hotkey(self.hwnd);
         }
-        if capturing && self.state.capturing_hotkey {
-            self.set_capturing_hotkey(false);
-        }
-        self.state.capturing_open_main_hotkey = capturing;
         self.invalidate();
     }
 
-    fn apply_new_open_main_hotkey(&mut self, new_cfg: HotkeyConfig) {
-        self.config.open_main_hotkey = new_cfg;
-        let _ = self.config.save_to(&self.config_path);
-        self.state.capturing_open_main_hotkey = false;
-        self.state.status_error = None;
-        self.invalidate();
-    }
-
-    fn apply_new_hotkey(&mut self, new_cfg: HotkeyConfig) {
-        shell_win32::unregister_global_hotkey(self.hwnd);
-        match shell_win32::register_global_hotkey(self.hwnd, &new_cfg) {
-            Ok(()) => {
-                self.config.hotkey = new_cfg;
+    fn apply_captured_hotkey(&mut self, slot: HotkeySlot, new_cfg: HotkeyConfig) {
+        match slot {
+            HotkeySlot::GlobalFloating => {
+                shell_win32::unregister_global_hotkey(self.hwnd);
+                match shell_win32::register_global_hotkey(self.hwnd, &new_cfg) {
+                    Ok(()) => {
+                        self.config.hotkey = new_cfg;
+                        let _ = self.config.save_to(&self.config_path);
+                        self.state.status_error = None;
+                    }
+                    Err(e) => {
+                        let _ = shell_win32::register_global_hotkey(self.hwnd, &self.config.hotkey);
+                        self.state.status_error = Some(format!(
+                            "Atajo {} ocupado ({e})",
+                            new_cfg.display_label()
+                        ));
+                    }
+                }
+            }
+            HotkeySlot::OpenMain => {
+                self.config.open_main_hotkey = new_cfg;
                 let _ = self.config.save_to(&self.config_path);
                 self.state.status_error = None;
             }
-            Err(e) => {
-                // Re-register previous hotkey so user isn't left without one
-                let _ = shell_win32::register_global_hotkey(self.hwnd, &self.config.hotkey);
-                self.state.status_error = Some(format!(
-                    "Atajo {} ocupado ({e})",
-                    new_cfg.display_label()
-                ));
+            HotkeySlot::Preview => {
+                self.config.preview_hotkey = new_cfg;
+                let _ = self.config.save_to(&self.config_path);
+                self.state.status_error = None;
             }
         }
-        self.state.capturing_hotkey = false;
+        self.state.capturing_hotkey = None;
         self.invalidate();
     }
 
@@ -380,9 +801,12 @@ impl UiRuntime {
         match action {
             UiAction::None => {}
             UiAction::HideWindow => unsafe {
+                self.stop_drag_selection();
                 self.capture_main_window_geometry();
                 self.stop_anim_timer();
                 let _ = KillTimer(self.hwnd, CARET_TIMER_ID);
+                let _ = KillTimer(self.hwnd, QUICKLOOK_SWITCH_TIMER_ID);
+                let _ = KillTimer(self.hwnd, FOLDER_COUNT_TIMER_ID);
                 let _ = ShowWindow(self.floating_hwnd, SW_HIDE);
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 self.renderer.release_floating_surface();
@@ -507,6 +931,15 @@ impl UiRuntime {
                     shell_win32::force_foreground_topmost(self.floating_hwnd);
                 } else {
                     unsafe {
+                        let _ = SetWindowPos(
+                            self.floating_hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
                         let _ = ShowWindow(self.floating_hwnd, SW_SHOW);
                     }
                 }
@@ -534,7 +967,8 @@ impl UiRuntime {
     }
 
     fn launch_selected(&mut self) {
-        if let Some(path) = self.state.selected_full_path() {
+        if let Some(path) = self.state.selected_active_path() {
+            self.record_history();
             match shell_win32::open_file(self.hwnd, &path) {
                 Ok(()) => {
                     let act = self.state.on_launch_result(true, None);
@@ -575,6 +1009,9 @@ impl UiRuntime {
                             self.state.scanning_drives_mask = 0;
                         }
                         self.state.paused = paused;
+                        if index_gen != self.state.index_gen {
+                            self.state.folder_counts.clear();
+                        }
                         self.state.index_gen = index_gen;
                     }
                     ServiceEvent::ScanProgress {
@@ -591,6 +1028,9 @@ impl UiRuntime {
                         // Buffer total_entries and do NOT wipe MetadataCache: applied smoothly
                         // once the 350 ms debounce expires so neither dates nor Info bar flicker.
                         self.pending_total_entries = Some(total_entries);
+                        if index_gen != self.state.index_gen {
+                            self.state.folder_counts.clear();
+                        }
                         self.state.index_gen = index_gen;
                         if self.state.mode != WindowMode::Hidden {
                             self.arm_index_refresh_debounce();
@@ -602,6 +1042,8 @@ impl UiRuntime {
                         rows,
                     } => {
                         if gen_id == self.state.query_gen {
+                            let prev_sel_path = self.state.selected_full_path();
+                            self.rows_offset = self.in_flight_query_offset;
                             self.state.total_matches = total_matches;
                             self.state.rows = rows;
                             let vis = self.renderer.visible_rows.max(1) as u64;
@@ -609,11 +1051,32 @@ impl UiRuntime {
                             if self.state.scroll_offset > max_off {
                                 self.state.scroll_offset = max_off;
                             }
+                            if let Some(exp) = &self.state.expanded_folder {
+                                let parent_pos = self.state.rows.iter().position(|r| {
+                                    r.is_dir
+                                        && join_row_path(r)
+                                            .eq_ignore_ascii_case(&exp.origin_full_path)
+                                });
+                                if let Some(pidx) = parent_pos {
+                                    if exp.selected_child.is_none() {
+                                        self.state.selected_row = pidx;
+                                    }
+                                } else {
+                                    self.state.expanded_folder = None;
+                                }
+                            }
                             self.schedule_visible_metadata();
                             self.sort_visible_by_metadata_if_needed();
                             if self.state.selected_row >= self.state.rows.len() {
                                 self.state.selected_row = 0;
                             }
+                            if self.drag_select_anchor.is_some() {
+                                self.sync_drag_selection_at_dip_y(self.last_mouse_dip.1);
+                            }
+                            if self.state.selected_full_path() != prev_sel_path {
+                                self.schedule_quicklook_switch();
+                            }
+                            self.schedule_folder_count();
                             if self.state.sync_floating_height() {
                                 self.start_anim_timer();
                             }
@@ -623,6 +1086,18 @@ impl UiRuntime {
                             }
                         }
                     }
+                    ServiceEvent::FolderChildCountReply {
+                        req_id: _,
+                        drive,
+                        entry_idx,
+                        index_gen,
+                        files,
+                        dirs,
+                    } => {
+                        self.state
+                            .insert_folder_count(drive, entry_idx, index_gen, files, dirs);
+                    }
+                    ServiceEvent::ExportChunk { .. } => {}
                     ServiceEvent::Error { message } => {
                         self.state.status_error = Some(message);
                     }
@@ -632,12 +1107,23 @@ impl UiRuntime {
         self.invalidate();
     }
 
-    fn handle_click(&mut self, dip_x: f32, dip_y: f32, double: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn handle_click(
+        &mut self,
+        dip_x: f32,
+        dip_y: f32,
+        px: i32,
+        py: i32,
+        ctrl: bool,
+        shift: bool,
+        double: bool,
+    ) {
         let hit = self.renderer.hit_test(dip_x, dip_y);
         match hit {
             HitTarget::MenuHeader(idx) => {
                 self.state.settings_open = false;
-                self.state.capturing_hotkey = false;
+                self.settings_scroll = 0.0;
+                self.set_capturing_hotkey(None);
                 self.state.open_menu = if self.state.open_menu == Some(idx) {
                     None
                 } else {
@@ -652,11 +1138,14 @@ impl UiRuntime {
                 match (m, i) {
                     (0, 0) => self.launch_selected(),
                     (0, 1) => self.pipe.send(ClientRequest::Rescan),
-                    (0, 2) => {
+                    (0, 2) => self.start_export(ExportFormat::Csv),
+                    (0, 3) => self.start_export(ExportFormat::Txt),
+                    (0, 4) => {
                         self.state.mode = WindowMode::Hidden;
+                        self.state.preview_session_active = false;
                         self.apply_action(UiAction::HideWindow);
                     }
-                    (0, 3) => {
+                    (0, 5) => {
                         self.capture_main_window_geometry();
                         unsafe { PostQuitMessage(0) }
                     }
@@ -685,13 +1174,17 @@ impl UiRuntime {
                     (2, 9) => {
                         self.config.omit_noisy_paths = !self.config.omit_noisy_paths;
                         let _ = self.config.save_to(&self.config_path);
+                        self.state.clear_view_overlays();
                         self.state.query_gen += 1;
                         self.state.scroll_offset = 0;
                         self.state.selected_row = 0;
                         self.state.has_user_selection = false;
                         self.dispatch_query();
                     }
-                    (3, 0) => self.state.settings_open = true,
+                    (3, 0) => {
+                        self.state.settings_open = true;
+                        self.settings_scroll = 0.0;
+                    }
                     (3, 1) => {
                         let next = !self.state.paused;
                         self.state.paused = next;
@@ -705,6 +1198,8 @@ impl UiRuntime {
                 self.state.open_menu = None;
                 self.state.info_menu_open = false;
                 self.state.settings_open = !self.state.settings_open;
+                self.settings_scroll = 0.0;
+                self.set_capturing_hotkey(None);
                 if self.state.settings_open {
                     self.state.anim_overlay_alpha = 0.0;
                     self.start_anim_timer();
@@ -752,21 +1247,101 @@ impl UiRuntime {
             HitTarget::OverlayBackdrop => {
                 self.state.open_menu = None;
                 self.state.settings_open = false;
+                self.settings_scroll = 0.0;
                 self.state.info_menu_open = false;
-                self.set_capturing_hotkey(false);
-                self.set_capturing_open_main_hotkey(false);
+                self.state.close_history();
+                self.set_capturing_hotkey(None);
                 self.invalidate();
             }
             HitTarget::InfoBarName => {
-                if let Some(path) = self.state.selected_full_path() {
+                if let Some(path) = self.state.selected_active_path() {
                     shell_win32::set_clipboard_text(self.hwnd, &path);
                     self.trigger_copy_toast();
                 }
             }
             HitTarget::InfoBarLocation => {
-                if let Some(path) = self.state.selected_full_path() {
+                if let Some(path) = self.state.selected_active_path() {
+                    self.record_history();
                     shell_win32::reveal_in_folder(self.hwnd, &path);
                 }
+            }
+            HitTarget::InlineScrollbarTrack | HitTarget::InlineScrollbarThumb => {
+                self.dragging_inline_scrollbar = true;
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.inline_scroll_to_dip_y(dip_y);
+            }
+            HitTarget::InlineBackRow => {
+                self.step_up_folder();
+            }
+            HitTarget::FolderExpandToggle(idx) => {
+                self.toggle_folder_expand(idx);
+            }
+            HitTarget::InlineChildRow(child_idx) => {
+                let mut open_dir = false;
+                if let Some(exp) = self.state.expanded_folder.as_mut() {
+                    if let Some(child) = exp.children.get(child_idx) {
+                        let path = child.full_path.clone();
+                        let is_dir = child.is_dir;
+                        exp.selected_child = Some(child_idx);
+                        if ctrl {
+                            self.state.toggle_select_path(path.clone(), None);
+                        } else {
+                            self.state.select_single_path(path.clone(), None);
+                        }
+                        if double {
+                            if is_dir {
+                                open_dir = true;
+                            } else {
+                                self.launch_selected();
+                            }
+                        } else {
+                            let drag_paths = self.state.active_selected_paths();
+                            self.drag_pending = Some((px, py, drag_paths));
+                            self.schedule_quicklook_switch();
+                            self.invalidate();
+                        }
+                    }
+                }
+                if open_dir {
+                    self.drill_into_subfolder(child_idx);
+                }
+            }
+            HitTarget::InlineOverflowRow => {
+                if let Some(exp) = &self.state.expanded_folder {
+                    let p = exp.parent_full_path.clone();
+                    self.record_history();
+                    let _ = shell_win32::open_file(self.hwnd, &p);
+                }
+            }
+            HitTarget::HistoryItem(idx) => {
+                if let Some(q) = self.state.history.entries.get(idx).cloned() {
+                    self.state.close_history();
+                    let act = self.state.on_text_changed(q);
+                    self.state.cursor_pos = self.state.query.len();
+                    self.apply_action(act);
+                }
+            }
+            HitTarget::HistoryDelete(idx) => {
+                if self.state.history.remove(idx) {
+                    let _ = self.state.history.save_to(&self.history_path);
+                    if self.state.history.entries.is_empty() {
+                        self.state.close_history();
+                    } else if self.state.history_index >= self.state.history.entries.len() {
+                        self.state.history_index = self.state.history.entries.len() - 1;
+                    }
+                    self.state.sync_floating_height();
+                    self.start_anim_timer();
+                    self.invalidate();
+                }
+            }
+            HitTarget::HistoryClear => {
+                self.state.history.clear();
+                let _ = self.state.history.save_to(&self.history_path);
+                self.state.close_history();
+                self.start_anim_timer();
+                self.invalidate();
             }
             HitTarget::InfoTagToggle(idx) => {
                 match idx {
@@ -810,20 +1385,117 @@ impl UiRuntime {
                     self.trigger_copy_toast();
                 }
             }
-            HitTarget::ResultRow(idx) => {
+            HitTarget::RowSelectMargin(idx) => {
                 self.state.open_menu = None;
-                self.state.selected_row = idx;
-                self.state.has_user_selection = true;
-                if let Some(row) = self.state.rows.get(idx) {
-                    let path = join_row_path(row);
-                    if self.meta.get_meta(&path).is_none() {
-                        self.meta.request_single(path);
+                if let Some(exp) = self.state.expanded_folder.as_mut() {
+                    exp.selected_child = None;
+                }
+                let row_path = self.state.rows.get(idx).map(join_row_path);
+                self.deferred_collapse_row = None;
+                self.drag_pending = None;
+                self.stop_drag_selection();
+
+                if ctrl {
+                    if let Some(p) = row_path.clone() {
+                        self.state.toggle_select_path(p, Some(idx));
+                    }
+                    self.start_drag_selection(idx);
+                } else if shift {
+                    self.state.select_range_rows(idx);
+                    self.start_drag_selection(self.state.row_selection_anchor.unwrap_or(idx));
+                } else {
+                    self.state.selected_row = idx;
+                    self.state.row_selection_anchor = Some(idx);
+                    self.state.selected_paths.clear();
+                    if let Some(p) = row_path.clone() {
+                        self.state.selected_paths.insert(p);
+                    }
+                    self.state.has_user_selection = true;
+                    self.start_drag_selection(idx);
+                }
+                if let Some(p) = row_path {
+                    if self.meta.get_meta(&p).is_none() {
+                        self.meta.request_single(p);
                     }
                 }
                 self.start_anim_timer();
+                self.schedule_quicklook_switch();
+                self.schedule_folder_count();
+                if double {
+                    self.stop_drag_selection();
+                    self.launch_selected();
+                } else {
+                    let cap_hwnd = if self.state.mode == WindowMode::FloatingBar {
+                        self.floating_hwnd
+                    } else {
+                        self.hwnd
+                    };
+                    unsafe {
+                        SetCapture(cap_hwnd);
+                    }
+                    self.invalidate();
+                }
+            }
+            HitTarget::ResultRow(idx) => {
+                self.state.open_menu = None;
+                if let Some(exp) = self.state.expanded_folder.as_mut() {
+                    exp.selected_child = None;
+                }
+                let row_path = self.state.rows.get(idx).map(join_row_path);
+                let was_selected = row_path
+                    .as_deref()
+                    .is_some_and(|p| self.state.is_path_selected(p));
+                self.deferred_collapse_row = None;
+                self.stop_drag_selection();
+                self.drag_pending = None;
+
+                if ctrl {
+                    if let Some(p) = row_path.clone() {
+                        self.state.toggle_select_path(p, Some(idx));
+                    }
+                } else if shift {
+                    self.state.select_range_rows(idx);
+                } else if self.state.selected_paths.len() > 1 && was_selected {
+                    // Defer collapsing multi-selection until mouse-up so user can drag all selected rows
+                    self.deferred_collapse_row = row_path.clone().map(|p| (idx, p));
+                } else {
+                    self.state.selected_row = idx;
+                    self.state.row_selection_anchor = Some(idx);
+                    self.state.selected_paths.clear();
+                    if let Some(p) = row_path.clone() {
+                        self.state.selected_paths.insert(p);
+                    }
+                    self.state.has_user_selection = true;
+                }
+                if let Some(p) = row_path {
+                    if self.meta.get_meta(&p).is_none() {
+                        self.meta.request_single(p);
+                    }
+                }
+                self.start_anim_timer();
+                self.schedule_quicklook_switch();
+                self.schedule_folder_count();
                 if double {
                     self.launch_selected();
                 } else {
+                    if was_selected && !ctrl && !shift {
+                        // Drag starting on an already-selected row performs native OLE Drag & Drop
+                        let drag_paths = self.state.active_selected_paths();
+                        if !drag_paths.is_empty() {
+                            self.drag_pending = Some((px, py, drag_paths));
+                        }
+                    } else if !ctrl && !shift {
+                        // Drag starting on an unselected row sweeps & multi-selects rows live
+                        self.start_drag_selection(idx);
+                        let cap_hwnd = if self.state.mode == WindowMode::FloatingBar {
+                            self.floating_hwnd
+                        } else {
+                            self.hwnd
+                        };
+                        unsafe {
+                            SetCapture(cap_hwnd);
+                        }
+                    }
                     self.invalidate();
                 }
             }
@@ -897,12 +1569,33 @@ impl UiRuntime {
                 self.invalidate();
             }
             HitTarget::SettingsHotkey => {
-                let next = !self.state.capturing_hotkey;
+                let next = if self.state.capturing_hotkey == Some(HotkeySlot::GlobalFloating) {
+                    None
+                } else {
+                    Some(HotkeySlot::GlobalFloating)
+                };
                 self.set_capturing_hotkey(next);
             }
             HitTarget::SettingsOpenMainHotkey => {
-                let next = !self.state.capturing_open_main_hotkey;
-                self.set_capturing_open_main_hotkey(next);
+                let next = if self.state.capturing_hotkey == Some(HotkeySlot::OpenMain) {
+                    None
+                } else {
+                    Some(HotkeySlot::OpenMain)
+                };
+                self.set_capturing_hotkey(next);
+            }
+            HitTarget::SettingsPreviewHotkey => {
+                let next = if self.state.capturing_hotkey == Some(HotkeySlot::Preview) {
+                    None
+                } else {
+                    Some(HotkeySlot::Preview)
+                };
+                self.set_capturing_hotkey(next);
+            }
+            HitTarget::SettingsTogglePreviewFollow => {
+                self.config.preview_follow_selection = !self.config.preview_follow_selection;
+                let _ = self.config.save_to(&self.config_path);
+                self.invalidate();
             }
             HitTarget::SettingsToggleStartup => {
                 self.config.start_with_windows = !self.config.start_with_windows;
@@ -912,14 +1605,15 @@ impl UiRuntime {
             }
             HitTarget::SettingsOpenFloating => {
                 self.state.settings_open = false;
-                self.state.capturing_hotkey = false;
+                self.settings_scroll = 0.0;
+                self.set_capturing_hotkey(None);
                 let act = self.state.on_global_hotkey();
                 self.apply_action(act);
             }
             HitTarget::SettingsClose => {
                 self.state.settings_open = false;
-                self.set_capturing_hotkey(false);
-                self.set_capturing_open_main_hotkey(false);
+                self.settings_scroll = 0.0;
+                self.set_capturing_hotkey(None);
                 self.invalidate();
             }
             _ => {
@@ -1023,6 +1717,7 @@ impl UiRuntime {
 
     fn set_filter(&mut self, filter: FilterKind) {
         self.state.filter = filter;
+        self.state.clear_view_overlays();
         self.state.query_gen += 1;
         self.state.selected_row = 0;
         self.state.has_user_selection = false;
@@ -1053,8 +1748,12 @@ impl UiRuntime {
             C::Copy => {
                 if let Some(sel) = self.state.selected_text().map(str::to_string) {
                     shell_win32::set_clipboard_text(hwnd, &sel);
-                } else if let Some(path) = self.state.selected_full_path() {
-                    shell_win32::set_clipboard_text(hwnd, &path);
+                } else {
+                    let paths = self.state.active_selected_paths();
+                    if !paths.is_empty() {
+                        shell_win32::set_clipboard_text(hwnd, &paths.join("\r\n"));
+                        self.trigger_copy_toast();
+                    }
                 }
             }
             C::Cut => {
@@ -1084,6 +1783,26 @@ impl UiRuntime {
                 self.apply_action(act);
             }
             C::MoveCursorLeft { select } => {
+                if !select && self.state.mode == WindowMode::MainWindow {
+                    if let Some(exp) = &self.state.expanded_folder {
+                        let on_origin = self
+                            .state
+                            .rows
+                            .get(self.state.selected_row)
+                            .is_some_and(|r| {
+                                r.is_dir
+                                    && join_row_path(r)
+                                        .eq_ignore_ascii_case(&exp.origin_full_path)
+                            });
+                        if on_origin {
+                            if exp.selected_child.is_none() {
+                                self.step_up_folder();
+                            }
+                            // When inside child rows, user must move back up to parent row to close/step up
+                            return None;
+                        }
+                    }
+                }
                 if !select && self.state.step_action_focus(-1) {
                     self.invalidate();
                 } else {
@@ -1093,6 +1812,31 @@ impl UiRuntime {
                 }
             }
             C::MoveCursorRight { select } => {
+                if !select && self.state.mode == WindowMode::MainWindow {
+                    if let Some(exp) = &self.state.expanded_folder {
+                        if let Some(ci) = exp.selected_child {
+                            if exp.children.get(ci).is_some_and(|c| c.is_dir) {
+                                self.drill_into_subfolder(ci);
+                                return None;
+                            }
+                        }
+                    }
+                    if self.state.has_user_selection
+                        && self
+                            .state
+                            .expanded_folder
+                            .as_ref()
+                            .is_none_or(|e| e.selected_child.is_none())
+                        && self
+                            .state
+                            .rows
+                            .get(self.state.selected_row)
+                            .is_some_and(|r| r.is_dir)
+                    {
+                        self.expand_folder_only(self.state.selected_row);
+                        return None;
+                    }
+                }
                 if !select && self.state.step_action_focus(1) {
                     self.invalidate();
                 } else {
@@ -1112,6 +1856,72 @@ impl UiRuntime {
                 self.invalidate();
             }
             C::MoveSelection(delta) => {
+                if self.state.history_open && !self.state.history.entries.is_empty() {
+                    let max_i = self.state.history.entries.len() - 1;
+                    self.state.history_index =
+                        (self.state.history_index as isize + delta).clamp(0, max_i as isize) as usize;
+                    self.state.ensure_history_visible();
+                    self.invalidate();
+                    return None;
+                }
+                if delta > 0
+                    && self.state.mode == WindowMode::FloatingBar
+                    && self.state.query.is_empty()
+                    && !self.state.history.entries.is_empty()
+                {
+                    self.state.open_history();
+                    self.start_anim_timer();
+                    self.invalidate();
+                    return None;
+                }
+                if self.state.mode == WindowMode::MainWindow {
+                    if let Some(exp) = self.state.expanded_folder.as_mut() {
+                        let max_vis = self.renderer.last_max_inline_visible.max(1);
+                        if let Some(ci) = exp.selected_child {
+                            if delta > 0 {
+                                if ci + 1 < exp.children.len() {
+                                    exp.selected_child = Some(ci + 1);
+                                    exp.ensure_selected_visible(max_vis);
+                                    self.schedule_quicklook_switch();
+                                    self.invalidate();
+                                    return None;
+                                }
+                                // Move past last child into next ResultRow
+                                exp.selected_child = None;
+                                self.state.move_selection(1);
+                                self.schedule_quicklook_switch();
+                                self.schedule_folder_count();
+                                self.invalidate();
+                                return None;
+                            } else if ci > 0 {
+                                exp.selected_child = Some(ci - 1);
+                                exp.ensure_selected_visible(max_vis);
+                                self.schedule_quicklook_switch();
+                                self.invalidate();
+                                return None;
+                            } else {
+                                exp.selected_child = None;
+                                self.schedule_quicklook_switch();
+                                self.schedule_folder_count();
+                                self.invalidate();
+                                return None;
+                            }
+                        } else if delta > 0 && !exp.children.is_empty() {
+                            let parent_idx = self.state.rows.iter().position(|r| {
+                                r.is_dir
+                                    && join_row_path(r)
+                                        .eq_ignore_ascii_case(&exp.origin_full_path)
+                            });
+                            if parent_idx == Some(self.state.selected_row) {
+                                exp.selected_child = Some(0);
+                                exp.ensure_selected_visible(max_vis);
+                                self.schedule_quicklook_switch();
+                                self.invalidate();
+                                return None;
+                            }
+                        }
+                    }
+                }
                 let vis = self.renderer.visible_rows.max(1);
                 let max_off = self.renderer.scrollbar.max_offset.min(u32::MAX as u64) as u32;
                 if delta > 0
@@ -1133,10 +1943,46 @@ impl UiRuntime {
                 } else {
                     self.state.move_selection(delta);
                     self.start_anim_timer();
+                    self.schedule_quicklook_switch();
+                    self.schedule_folder_count();
                     self.invalidate();
                 }
             }
+            C::ExtendSelection(delta) => {
+                if !self.state.rows.is_empty() {
+                    let max_idx = self.state.rows.len() - 1;
+                    let target =
+                        (self.state.selected_row as isize + delta).clamp(0, max_idx as isize) as usize;
+                    self.state.select_range_rows(target);
+                    self.invalidate();
+                }
+            }
+            C::SelectAllRows => {
+                self.state.select_all_loaded_rows();
+                self.invalidate();
+            }
+            C::ExpandFolder => {
+                if self.state.mode == WindowMode::MainWindow {
+                    self.toggle_folder_expand(self.state.selected_row);
+                }
+            }
+            C::CollapseFolder => {
+                if self.state.expanded_folder.take().is_some() {
+                    self.schedule_folder_count();
+                    self.invalidate();
+                }
+            }
+            C::OpenHistory => {
+                if self.state.history_open {
+                    self.state.close_history();
+                } else {
+                    self.state.open_history();
+                }
+                self.start_anim_timer();
+                self.invalidate();
+            }
             C::PageMove(dir) => {
+                self.state.expanded_folder = None;
                 let step = self.renderer.visible_rows.max(1) as u32;
                 let max_off = self.renderer.scrollbar.max_offset.min(u32::MAX as u64) as u32;
                 let next = if dir > 0 {
@@ -1157,10 +2003,13 @@ impl UiRuntime {
                     self.state.selected_row = target;
                     self.state.has_user_selection = true;
                     self.start_anim_timer();
+                    self.schedule_quicklook_switch();
+                    self.schedule_folder_count();
                     self.invalidate();
                 }
             }
             C::JumpToStart => {
+                self.state.expanded_folder = None;
                 self.state.selected_row = 0;
                 self.state.has_user_selection = true;
                 if self.state.scroll_offset != 0 {
@@ -1168,10 +2017,13 @@ impl UiRuntime {
                     self.request_scroll_query();
                 } else {
                     self.start_anim_timer();
+                    self.schedule_quicklook_switch();
+                    self.schedule_folder_count();
                     self.invalidate();
                 }
             }
             C::JumpToEnd => {
+                self.state.expanded_folder = None;
                 let max_off = self.renderer.scrollbar.max_offset.min(u32::MAX as u64) as u32;
                 self.state.has_user_selection = true;
                 if self.state.scroll_offset != max_off {
@@ -1181,22 +2033,41 @@ impl UiRuntime {
                 } else {
                     self.state.selected_row = self.state.rows.len().saturating_sub(1);
                     self.start_anim_timer();
+                    self.schedule_quicklook_switch();
+                    self.schedule_folder_count();
                     self.invalidate();
                 }
             }
             C::OpenSelected => {
+                if self.state.history_open {
+                    if let Some(q) = self
+                        .state
+                        .history
+                        .entries
+                        .get(self.state.history_index)
+                        .cloned()
+                    {
+                        self.state.close_history();
+                        let act = self.state.on_text_changed(q);
+                        self.state.cursor_pos = self.state.query.len();
+                        self.apply_action(act);
+                    }
+                    return None;
+                }
                 if self.state.mode == WindowMode::FloatingBar {
                     match self.state.action_focus {
                         RowActionFocus::Reveal => {
-                            if let Some(path) = self.state.selected_full_path() {
+                            if let Some(path) = self.state.selected_active_path() {
+                                self.record_history();
                                 shell_win32::reveal_in_folder(hwnd, &path);
                             }
                             self.invalidate();
                             return None;
                         }
                         RowActionFocus::Copy => {
-                            if let Some(path) = self.state.selected_full_path() {
-                                shell_win32::set_clipboard_text(hwnd, &path);
+                            let paths = self.state.active_selected_paths();
+                            if !paths.is_empty() {
+                                shell_win32::set_clipboard_text(hwnd, &paths.join("\r\n"));
                                 self.trigger_copy_toast();
                             }
                             return None;
@@ -1204,23 +2075,31 @@ impl UiRuntime {
                         RowActionFocus::None => {}
                     }
                 }
+                if let Some(exp) = &self.state.expanded_folder {
+                    if let Some(ci) = exp.selected_child {
+                        if exp.children.get(ci).is_some_and(|c| c.is_dir) {
+                            self.drill_into_subfolder(ci);
+                            return None;
+                        }
+                    }
+                }
                 self.launch_selected();
             }
             C::RevealInFolder => {
-                if let Some(path) = self.state.selected_full_path() {
+                if let Some(path) = self.state.selected_active_path() {
+                    self.record_history();
                     shell_win32::reveal_in_folder(hwnd, &path);
                 }
             }
             C::CopySelectedPath => {
-                if let Some(path) = self.state.selected_full_path() {
-                    shell_win32::set_clipboard_text(hwnd, &path);
-                    if self.state.mode == WindowMode::FloatingBar {
-                        self.trigger_copy_toast();
-                    }
+                let paths = self.state.active_selected_paths();
+                if !paths.is_empty() {
+                    shell_win32::set_clipboard_text(hwnd, &paths.join("\r\n"));
+                    self.trigger_copy_toast();
                 }
             }
             C::OpenContextMenu => {
-                if let Some(path) = self.state.selected_full_path() {
+                if let Some(path) = self.state.selected_active_path() {
                     self.state.context_menu_open = true;
                     self.invalidate();
                     return Some(path);
@@ -1229,7 +2108,8 @@ impl UiRuntime {
             C::FocusAndSelectAll => {
                 self.state.open_menu = None;
                 self.state.settings_open = false;
-                self.state.capturing_hotkey = false;
+                self.settings_scroll = 0.0;
+                self.set_capturing_hotkey(None);
                 self.state.select_all();
                 self.reset_caret_blink();
                 self.invalidate();
@@ -1241,7 +2121,8 @@ impl UiRuntime {
                 if self.state.mode == WindowMode::MainWindow {
                     self.state.open_menu = None;
                     self.state.settings_open = !self.state.settings_open;
-                    self.state.capturing_hotkey = false;
+                    self.settings_scroll = 0.0;
+                    self.set_capturing_hotkey(None);
                     if self.state.settings_open {
                         self.state.anim_overlay_alpha = 0.0;
                         self.start_anim_timer();
@@ -1256,6 +2137,7 @@ impl UiRuntime {
             }
             C::OpenInMain => {
                 if self.state.mode == WindowMode::FloatingBar {
+                    self.record_history();
                     let act = self.state.on_open_main_window();
                     self.apply_action(act);
                 }
@@ -1338,7 +2220,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
                         if hwnd == rt.hwnd {
-                            let toast = rt.is_copy_toast_active();
+                            let now = Instant::now();
+                            let toast_text = rt
+                                .status_toast
+                                .as_ref()
+                                .and_then(|(m, u)| (now < *u).then_some(m.as_str()));
                             rt.renderer.paint(
                                 &rt.state,
                                 &rt.config,
@@ -1347,7 +2233,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 rt.width_dip,
                                 rt.height_dip,
                                 rt.hover,
-                                toast,
+                                toast_text,
+                                rt.settings_scroll,
                             );
                         }
                     }
@@ -1475,10 +2362,51 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     }
                                 }
                             }
-                        } else if timer_id == COPY_TOAST_TIMER_ID {
-                            let _ = KillTimer(hwnd, COPY_TOAST_TIMER_ID);
-                            rt.copy_toast_until = None;
+                        } else if timer_id == TOAST_TIMER_ID {
+                            let _ = KillTimer(hwnd, TOAST_TIMER_ID);
+                            rt.status_toast = None;
                             rt.invalidate();
+                        } else if timer_id == QUICKLOOK_SWITCH_TIMER_ID {
+                            let _ = KillTimer(hwnd, QUICKLOOK_SWITCH_TIMER_ID);
+                            if rt.state.preview_session_active
+                                && rt.config.preview_follow_selection
+                                && !(rt.state.mode == WindowMode::FloatingBar
+                                    && rt.state.query.is_empty())
+                            {
+                                if let Some(path) = rt.state.selected_active_path() {
+                                    rt.quicklook.send(QuickLookCommand::Switch, path);
+                                }
+                            }
+                        } else if timer_id == FOLDER_COUNT_TIMER_ID {
+                            let _ = KillTimer(hwnd, FOLDER_COUNT_TIMER_ID);
+                            rt.request_folder_count_now();
+                        } else if timer_id == DRAG_AUTOSCROLL_TIMER_ID {
+                            let lbtn = (GetKeyState(0x01) as u16 & 0x8000) != 0;
+                            if !lbtn || rt.drag_select_anchor.is_none() {
+                                rt.stop_drag_selection();
+                            } else if !rt.query_in_flight {
+                                // Step strictly 1 row per completed IPC response so no file is ever skipped,
+                                // even in FloatingBar (limit = 9) or during fast edge drags.
+                                let max_off =
+                                    rt.renderer.scrollbar.max_offset.min(u32::MAX as u64) as u32;
+                                let dir = rt.drag_autoscroll_dir;
+                                if dir > 0 && rt.state.scroll_offset < max_off {
+                                    rt.state.scroll_offset =
+                                        rt.state.scroll_offset.saturating_add(1).min(max_off);
+                                    rt.request_scroll_query();
+                                } else if dir < 0 && rt.state.scroll_offset > 0 {
+                                    rt.state.scroll_offset =
+                                        rt.state.scroll_offset.saturating_sub(1);
+                                    rt.request_scroll_query();
+                                } else {
+                                    if rt.sync_drag_selection_at_dip_y(rt.last_mouse_dip.1) {
+                                        rt.invalidate();
+                                    }
+                                    rt.drag_autoscroll_dir = 0;
+                                    rt.drag_autoscroll_ms = 0;
+                                    let _ = KillTimer(hwnd, DRAG_AUTOSCROLL_TIMER_ID);
+                                }
+                            }
                         }
                     }
                 }
@@ -1528,12 +2456,107 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             });
             LRESULT(0)
         }
+        WM_FOLDER_TREE_READY => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        while let Ok(FolderLoadResult::Ready { req_id, folder }) =
+                            rt.folder_loader.rx.try_recv()
+                        {
+                            if req_id == rt.tree_req_id && rt.state.mode == WindowMode::MainWindow {
+                                let already_same_origin = rt
+                                    .state
+                                    .expanded_folder
+                                    .as_ref()
+                                    .is_some_and(|e| {
+                                        e.origin_full_path.eq_ignore_ascii_case(&folder.origin_full_path)
+                                    });
+                                let desired = folder
+                                    .total_inline_entries()
+                                    .clamp(1, DEFAULT_INLINE_VISIBLE);
+                                let origin_path = folder.origin_full_path.clone();
+                                rt.state.expanded_folder = Some(folder);
+                                if !already_same_origin {
+                                    // Auto-center parent folder when expanded near the bottom so all 9 inline rows fit
+                                    let vis = rt.renderer.visible_rows.max(1);
+                                    if let Some(parent_vis) = rt.state.rows.iter().position(|r| {
+                                        r.is_dir
+                                            && join_row_path(r).eq_ignore_ascii_case(&origin_path)
+                                    }) {
+                                        if vis.saturating_sub(parent_vis + 1) < desired {
+                                            let max_parent_vis = vis.saturating_sub(desired + 1);
+                                            let target_vis = (vis / 2).min(max_parent_vis);
+                                            let shift = parent_vis.saturating_sub(target_vis) as u32;
+                                            let max_off = rt
+                                                .renderer
+                                                .scrollbar
+                                                .max_offset
+                                                .min(u32::MAX as u64) as u32;
+                                            let next_off = rt
+                                                .state
+                                                .scroll_offset
+                                                .saturating_add(shift)
+                                                .min(max_off);
+                                            if next_off != rt.state.scroll_offset {
+                                                let actual = (next_off - rt.state.scroll_offset) as usize;
+                                                rt.state.scroll_offset = next_off;
+                                                rt.state.selected_row = parent_vis.saturating_sub(actual);
+                                                rt.dispatch_query();
+                                            }
+                                        }
+                                    }
+                                }
+                                rt.invalidate();
+                            }
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_EXPORT_DONE => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        rt.export_in_progress = false;
+                        let res = rt.export_result.lock().unwrap().take();
+                        if let Some(res) = res {
+                            match res {
+                                Ok((_, count)) => {
+                                    rt.show_toast(
+                                        format!("{count} {}", rt.strings.export_done_suffix),
+                                        2500,
+                                    );
+                                }
+                                Err(_) => {
+                                    rt.show_toast(rt.strings.export_failed.to_string(), 2500);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_QUICKLOOK_STATUS => {
+            if wparam.0 == 0 {
+                RUNTIME.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(rt) = guard.as_mut() {
+                            rt.state.preview_session_active = false;
+                            rt.show_toast(rt.strings.status_quicklook_missing.to_string(), 2500);
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             if wparam.0 as i32 == shell_win32::GLOBAL_HOTKEY_ID {
                 RUNTIME.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
-                            if !rt.state.capturing_hotkey {
+                            if rt.state.capturing_hotkey.is_none() {
                                 let act = rt.state.on_global_hotkey();
                                 rt.apply_action(act);
                             }
@@ -1587,6 +2610,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             RUNTIME.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
+                        if hwnd == rt.floating_hwnd && rt.state.mode == WindowMode::FloatingBar {
+                            let _ = SetWindowPos(
+                                rt.floating_hwnd,
+                                HWND_TOPMOST,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
                         rt.state.focused = true;
                         rt.reset_caret_blink();
                         rt.invalidate();
@@ -1626,38 +2660,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
                         let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
 
-                        if rt.state.capturing_hotkey {
+                        if let Some(slot) = rt.state.capturing_hotkey {
                             handled = true;
                             if vk == VK_ESCAPE.0 {
-                                rt.set_capturing_hotkey(false);
+                                rt.set_capturing_hotkey(None);
                             } else if let Some(key_name) = shell_win32::vk_to_key_name(vk) {
                                 if alt || ctrl || shift {
-                                    rt.apply_new_hotkey(HotkeyConfig {
-                                        alt,
-                                        ctrl,
-                                        shift,
-                                        key: key_name,
-                                    });
+                                    rt.apply_captured_hotkey(
+                                        slot,
+                                        HotkeyConfig {
+                                            alt,
+                                            ctrl,
+                                            shift,
+                                            key: key_name,
+                                        },
+                                    );
                                 }
                             }
                             return;
                         }
 
-                        if rt.state.capturing_open_main_hotkey {
-                            handled = true;
-                            if vk == VK_ESCAPE.0 {
-                                rt.set_capturing_open_main_hotkey(false);
-                            } else if let Some(key_name) = shell_win32::vk_to_key_name(vk) {
-                                if alt || ctrl || shift {
-                                    rt.apply_new_open_main_hotkey(HotkeyConfig {
-                                        alt,
-                                        ctrl,
-                                        shift,
-                                        key: key_name,
-                                    });
-                                }
+                        // Configurable QuickLook preview hotkey (active in MainWindow & non-empty FloatingBar)
+                        if let Some(key_name) = shell_win32::vk_to_key_name(vk) {
+                            let prev_hk = &rt.config.preview_hotkey;
+                            if ctrl == prev_hk.ctrl
+                                && alt == prev_hk.alt
+                                && shift == prev_hk.shift
+                                && key_name.eq_ignore_ascii_case(&prev_hk.key)
+                            {
+                                handled = true;
+                                rt.suppress_next_char = true;
+                                rt.suppress_next_syschar = true;
+                                rt.trigger_quicklook_toggle();
+                                return;
                             }
-                            return;
                         }
 
                         // Custom `open_main_hotkey` check while in FloatingBar (supports Alt/Ctrl/Shift combos)
@@ -1677,15 +2713,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             }
                         }
 
-                        if msg == WM_SYSKEYDOWN {
+                        if rt.state.history_open && vk == VK_DELETE.0 {
+                            handled = true;
+                            let idx = rt.state.history_index;
+                            if rt.state.history.remove(idx) {
+                                let _ = rt.state.history.save_to(&rt.history_path);
+                                if rt.state.history.entries.is_empty() {
+                                    rt.state.close_history();
+                                } else if rt.state.history_index >= rt.state.history.entries.len() {
+                                    rt.state.history_index = rt.state.history.entries.len() - 1;
+                                }
+                                rt.state.sync_floating_height();
+                                rt.start_anim_timer();
+                                rt.invalidate();
+                            }
                             return;
                         }
+
                         if let Some(logical) = win32_vk_to_logical(vk) {
                             let ev = KeyEvent {
                                 key: logical,
                                 primary: ctrl,
                                 word_mod: ctrl,
                                 shift,
+                                alt,
                             };
                             if let Some(cmd) = resolve_shortcut(ev) {
                                 // Skip default hardcoded OpenInMain so a rebound custom hotkey takes full ownership
@@ -1693,6 +2744,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     return;
                                 }
                                 handled = true;
+                                if msg == WM_SYSKEYDOWN {
+                                    rt.suppress_next_syschar = true;
+                                }
                                 ctx_menu_path = rt.execute_shortcut(hwnd, cmd);
                             }
                         }
@@ -1719,9 +2773,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SYSCHAR => {
             let mut swallow = false;
             RUNTIME.with(|cell| {
-                if let Ok(guard) = cell.try_borrow() {
-                    if let Some(rt) = guard.as_ref() {
-                        swallow = rt.state.capturing_hotkey || rt.state.capturing_open_main_hotkey;
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        if rt.suppress_next_syschar {
+                            rt.suppress_next_syschar = false;
+                            swallow = true;
+                        } else {
+                            swallow = rt.state.capturing_hotkey.is_some();
+                        }
                     }
                 }
             });
@@ -1733,16 +2792,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_CHAR => {
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-            if !ctrl {
+            let mut consumed_suppress = false;
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        if rt.suppress_next_char {
+                            rt.suppress_next_char = false;
+                            consumed_suppress = true;
+                        }
+                    }
+                }
+            });
+            if !consumed_suppress && !ctrl {
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {
                     if !ch.is_control() {
                         RUNTIME.with(|cell| {
                             if let Ok(mut guard) = cell.try_borrow_mut() {
                                 if let Some(rt) = guard.as_mut() {
-                                    if rt.state.capturing_hotkey
-                                        || rt.state.capturing_open_main_hotkey
-                                    {
+                                    if rt.state.capturing_hotkey.is_some() {
                                         return;
+                                    }
+                                    if rt.state.history_open {
+                                        rt.state.close_history();
                                     }
                                     let mut buf = [0u8; 4];
                                     let act = rt.state.insert_text(ch.encode_utf8(&mut buf));
@@ -1756,14 +2827,51 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            let mut drag_to_start: Option<Vec<String>> = None;
             RUNTIME.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
                         let s = rt.scale();
-                        let dip_x = loword_i16(lparam) / s;
-                        let dip_y = hiword_i16(lparam) / s;
+                        let px = loword_i16(lparam) as i32;
+                        let py = hiword_i16(lparam) as i32;
+                        let dip_x = px as f32 / s;
+                        let dip_y = py as f32 / s;
+                        rt.last_mouse_dip = (dip_x, dip_y);
+                        if let Some((sx, sy, _)) = &rt.drag_pending {
+                            let lbtn = (GetKeyState(0x01) as u16 & 0x8000) != 0;
+                            if !lbtn {
+                                rt.drag_pending = None;
+                            } else {
+                                let cx_drag = GetSystemMetrics(SM_CXDRAG).max(4);
+                                let cy_drag = GetSystemMetrics(SM_CYDRAG).max(4);
+                                if (px - *sx).abs() >= cx_drag || (py - *sy).abs() >= cy_drag {
+                                    if let Some((_, _, paths)) = rt.drag_pending.take() {
+                                        rt.deferred_collapse_row = None;
+                                        let _ = ReleaseCapture();
+                                        rt.suppress_focus_loss = true;
+                                        if !rt.ole_initialized && OleInitialize(None).is_ok() {
+                                            rt.ole_initialized = true;
+                                        }
+                                        drag_to_start = Some(paths);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
                         if rt.dragging_scrollbar {
                             rt.scroll_to_dip_y(dip_y);
+                        } else if rt.dragging_inline_scrollbar {
+                            rt.inline_scroll_to_dip_y(dip_y);
+                        } else if rt.drag_select_anchor.is_some() {
+                            let lbtn = (GetKeyState(0x01) as u16 & 0x8000) != 0;
+                            if !lbtn {
+                                rt.stop_drag_selection();
+                            } else {
+                                if rt.sync_drag_selection_at_dip_y(dip_y) {
+                                    rt.invalidate();
+                                }
+                                rt.update_drag_autoscroll_timer(dip_y);
+                            }
                         } else if rt.dragging_h_scrollbar {
                             rt.h_scroll_to_dip_x(dip_x);
                         } else if rt.dragging_sv_pad {
@@ -1804,13 +2912,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
             });
+            if let Some(paths) = drag_to_start {
+                let _ = dnd::start_file_drag(&paths);
+                RUNTIME.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(rt) = guard.as_mut() {
+                            rt.suppress_focus_loss = false;
+                            rt.invalidate();
+                        }
+                    }
+                });
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             RUNTIME.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
+                        rt.drag_pending = None;
+                        rt.stop_drag_selection();
+                        if let Some((idx, path)) = rt.deferred_collapse_row.take() {
+                            rt.state.select_single_path(path, Some(idx));
+                            rt.schedule_folder_count();
+                            rt.schedule_quicklook_switch();
+                            rt.invalidate();
+                        }
                         if rt.dragging_scrollbar
+                            || rt.dragging_inline_scrollbar
                             || rt.dragging_h_scrollbar
                             || rt.dragging_col_div.is_some()
                             || rt.drag_col_header.is_some()
@@ -1825,6 +2953,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             let drop_slot = rt.renderer.drag_col_drop_slot.take();
 
                             rt.dragging_scrollbar = false;
+                            rt.dragging_inline_scrollbar = false;
                             rt.dragging_h_scrollbar = false;
                             rt.dragging_col_div = None;
                             rt.drag_col_reordering = false;
@@ -1859,18 +2988,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDOWN => {
             RUNTIME.with(|cell| {
-                if let Some(rt) = cell.borrow_mut().as_mut() {
-                    let s = rt.scale();
-                    rt.handle_click(loword_i16(lparam) / s, hiword_i16(lparam) / s, false);
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        let s = rt.scale();
+                        let px = loword_i16(lparam) as i32;
+                        let py = hiword_i16(lparam) as i32;
+                        let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                        let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                        rt.handle_click(px as f32 / s, py as f32 / s, px, py, ctrl, shift, false);
+                    }
                 }
             });
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
             RUNTIME.with(|cell| {
-                if let Some(rt) = cell.borrow_mut().as_mut() {
-                    let s = rt.scale();
-                    rt.handle_click(loword_i16(lparam) / s, hiword_i16(lparam) / s, true);
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        let s = rt.scale();
+                        let px = loword_i16(lparam) as i32;
+                        let py = hiword_i16(lparam) as i32;
+                        let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                        let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                        rt.handle_click(px as f32 / s, py as f32 / s, px, py, ctrl, shift, true);
+                    }
                 }
             });
             LRESULT(0)
@@ -1895,17 +3036,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             rt.invalidate();
                             return;
                         }
+                        if let HitTarget::InlineChildRow(ci) = hit {
+                            if let Some(exp) = rt.state.expanded_folder.as_mut() {
+                                if let Some(child) = exp.children.get(ci) {
+                                    exp.selected_child = Some(ci);
+                                    path_to_show = Some(child.full_path.clone());
+                                    rt.state.context_menu_open = true;
+                                    rt.invalidate();
+                                }
+                            }
+                            return;
+                        }
                         let row_idx = match hit {
                             HitTarget::ResultRow(idx)
+                            | HitTarget::RowSelectMargin(idx)
                             | HitTarget::RowActionReveal(idx)
                             | HitTarget::RowActionCopy(idx) => Some(idx),
                             _ => None,
                         };
                         if let Some(idx) = row_idx {
-                            rt.state.selected_row = idx;
+                            let row_path = rt.state.rows.get(idx).map(join_row_path);
+                            if !row_path
+                                .as_deref()
+                                .is_some_and(|p| rt.state.is_path_selected(p))
+                            {
+                                rt.state.selected_row = idx;
+                                rt.state.selected_paths.clear();
+                                if let Some(p) = row_path.clone() {
+                                    rt.state.selected_paths.insert(p);
+                                }
+                            }
                             rt.state.has_user_selection = true;
                             rt.state.context_menu_open = true;
-                            path_to_show = rt.state.selected_full_path();
+                            path_to_show = row_path;
                             rt.invalidate();
                         }
                     }
@@ -1929,8 +3092,46 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             RUNTIME.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
-                        if rt.state.open_menu.is_some() || rt.state.settings_open {
+                        if rt.state.settings_open {
+                            let pad = 16.0_f32;
+                            let panel_h =
+                                SETTINGS_CONTENT_H.min((rt.height_dip.max(320.0) - pad * 2.0).max(160.0));
+                            let max_scroll = (SETTINGS_CONTENT_H - panel_h).max(0.0);
+                            if max_scroll > 0.5 {
+                                let step = -(delta as f32) * 0.4;
+                                let next = (rt.settings_scroll + step).clamp(0.0, max_scroll);
+                                if (next - rt.settings_scroll).abs() > 0.25 {
+                                    rt.settings_scroll = next;
+                                    rt.invalidate();
+                                }
+                            }
                             return;
+                        }
+                        if rt.state.open_menu.is_some() {
+                            return;
+                        }
+                        if rt.state.mode == WindowMode::MainWindow {
+                            if let Some(in_r) = rt.renderer.inline_list_rect {
+                                let (mx, my) = rt.last_mouse_dip;
+                                if in_r.contains(mx, my) {
+                                    let max_vis = rt.renderer.last_max_inline_visible.max(1);
+                                    if let Some(exp) = rt.state.expanded_folder.as_mut() {
+                                        let max_sc = exp.max_inline_scroll(max_vis);
+                                        if max_sc > 0 {
+                                            let next = if delta < 0 {
+                                                exp.inline_scroll.saturating_add(2).min(max_sc)
+                                            } else {
+                                                exp.inline_scroll.saturating_sub(2)
+                                            };
+                                            if next != exp.inline_scroll {
+                                                exp.inline_scroll = next;
+                                                rt.invalidate();
+                                            }
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                         if shift && rt.state.mode == WindowMode::MainWindow && rt.renderer.h_scrollbar.visible {
@@ -1976,6 +3177,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             RUNTIME.with(|cell| {
                 if let Some(rt) = cell.borrow_mut().as_mut() {
                     rt.state.mode = WindowMode::Hidden;
+                    rt.state.preview_session_active = false;
                     rt.apply_action(UiAction::HideWindow);
                 }
             });
@@ -2012,6 +3214,7 @@ fn main() -> windows::core::Result<()> {
 
         let start_minimized = std::env::args().any(|a| a == "--minimized");
         let config_path = AppConfig::default_path();
+        let history_path = QueryHistory::default_path();
         let config = AppConfig::load_from(&config_path);
         let strings = resolve_strings(config.language);
 
@@ -2107,6 +3310,8 @@ fn main() -> windows::core::Result<()> {
         }
 
         let pipe = PipeClient::start(hwnd_raw);
+        let quicklook = QuickLookClient::new(hwnd_raw);
+        let folder_loader = FolderTreeLoader::new(hwnd_raw);
         let meta = MetadataCache::new(hwnd_raw);
         let initial_mode = if start_minimized {
             WindowMode::Hidden
@@ -2114,6 +3319,7 @@ fn main() -> windows::core::Result<()> {
             WindowMode::MainWindow
         };
         let mut state = AppState::new(initial_mode);
+        state.history = QueryHistory::load_from(&history_path);
         state.floating_entrance_style = if config.floating_center_expand {
             FloatingEntranceStyle::CenterExpand
         } else {
@@ -2131,28 +3337,48 @@ fn main() -> windows::core::Result<()> {
             floating_y: 0,
             hover: HitTarget::None,
             dragging_scrollbar: false,
+            dragging_inline_scrollbar: false,
             dragging_h_scrollbar: false,
             dragging_col_div: None,
             drag_col_header: None,
             drag_col_reordering: false,
             dragging_sv_pad: false,
             dragging_hue_bar: false,
+            last_mouse_dip: (0.0, 0.0),
+            drag_pending: None,
+            drag_select_anchor: None,
+            drag_selected_by_idx: BTreeMap::new(),
+            drag_autoscroll_dir: 0,
+            drag_autoscroll_ms: 0,
+            deferred_collapse_row: None,
+            ole_initialized: false,
             wheel_accum: 0,
             query_in_flight: false,
+            in_flight_query_offset: 0,
+            rows_offset: 0,
             pending_scroll_query: false,
             dirty_index_refresh: false,
             pending_total_entries: None,
             last_user_activity: Instant::now(),
-            copy_toast_until: None,
+            status_toast: None,
+            settings_scroll: 0.0,
+            suppress_next_char: false,
+            suppress_next_syschar: false,
             anim_last_tick: None,
             suppress_focus_loss: false,
             restore_msg,
             config_path,
+            history_path,
             config,
             strings,
             state,
             renderer,
             pipe,
+            quicklook,
+            folder_loader,
+            tree_req_id: 0,
+            export_in_progress: false,
+            export_result: Arc::new(Mutex::new(None)),
             meta,
             vsync: VsyncPacer::new(),
             _tray: tray,
@@ -2177,7 +3403,14 @@ fn main() -> windows::core::Result<()> {
             DispatchMessageW(&msg);
         }
 
-        RUNTIME.with(|cell| *cell.borrow_mut() = None);
+        let was_ole = RUNTIME.with(|cell| {
+            cell.borrow_mut()
+                .take()
+                .is_some_and(|rt| rt.ole_initialized)
+        });
+        if was_ole {
+            OleUninitialize();
+        }
         Ok(())
     }
 }

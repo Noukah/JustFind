@@ -2,6 +2,7 @@
 name = "ntfs-index-service"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 
 [dependencies]
 file-index-core = { path = "../core" }

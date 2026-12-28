@@ -220,27 +220,28 @@ fn run_client_loop(
 
         while !stop.load(Ordering::Relaxed) && !disconnected.load(Ordering::Relaxed) {
             match req_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(mut req) => {
-                    // Coalesce bursty scroll/typing Query requests so only the latest Query is sent,
-                    // while preserving any non-Query control requests (Status, Rescan).
-                    let mut extra: Vec<ClientRequest> = Vec::new();
-                    if matches!(req, ClientRequest::Query { .. }) {
-                        while let Ok(next) = req_rx.try_recv() {
-                            if matches!(next, ClientRequest::Query { .. }) {
-                                req = next;
-                            } else {
-                                extra.push(next);
-                            }
-                        }
-                    }
-                    if let Ok(frame) = encode_frame(&req) {
-                        if write_all_ov(h, &frame).is_err() {
-                            break;
-                        }
+                Ok(first) => {
+                    // Three-slot draining: coalesce bursty Query and FolderChildCount requests
+                    // (latest-wins) while preserving all control messages (Status, Rescan, SetPaused).
+                    let mut latest_query: Option<ClientRequest> = None;
+                    let mut latest_folder_count: Option<ClientRequest> = None;
+                    let mut controls: Vec<ClientRequest> = Vec::new();
+                    let mut push_req = |r: ClientRequest| match r {
+                        ClientRequest::Query { .. } => latest_query = Some(r),
+                        ClientRequest::FolderChildCount { .. } => latest_folder_count = Some(r),
+                        other => controls.push(other),
+                    };
+                    push_req(first);
+                    while let Ok(next) = req_rx.try_recv() {
+                        push_req(next);
                     }
                     let mut write_failed = false;
-                    for ctl in extra {
-                        if let Ok(frame) = encode_frame(&ctl) {
+                    for item in latest_query
+                        .into_iter()
+                        .chain(latest_folder_count)
+                        .chain(controls)
+                    {
+                        if let Ok(frame) = encode_frame(&item) {
                             if write_all_ov(h, &frame).is_err() {
                                 write_failed = true;
                                 break;

@@ -36,6 +36,8 @@ pub struct KeyEvent {
     /// `Ctrl` on Windows/Linux, `Option`/`Alt` on macOS.
     pub word_mod: bool,
     pub shift: bool,
+    /// `Alt` on Windows/Linux (separate from macOS `Option` word mod).
+    pub alt: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,11 +55,16 @@ pub enum ShortcutCommand {
     MoveCursorHome { select: bool },
     MoveCursorEnd { select: bool },
 
-    // Result navigation
+    // Result navigation & folder tree
     MoveSelection(isize),
+    ExtendSelection(isize),
+    SelectAllRows,
     PageMove(isize),
     JumpToStart,
     JumpToEnd,
+    ExpandFolder,
+    CollapseFolder,
+    OpenHistory,
 
     // Selected file actions
     OpenSelected,
@@ -79,9 +86,17 @@ pub fn resolve_shortcut(ev: KeyEvent) -> Option<ShortcutCommand> {
     use LogicalKey as K;
     use ShortcutCommand as C;
 
+    if ev.alt {
+        return match (ev.primary, ev.shift, ev.word_mod, ev.key) {
+            (false, false, false, K::Down) => Some(C::OpenHistory),
+            _ => None,
+        };
+    }
+
     match (ev.primary, ev.shift, ev.word_mod, ev.key) {
         // --- Text editing ---
         (true, false, _, K::Char('S')) | (true, false, _, K::Char('A')) => Some(C::SelectAll),
+        (true, true, _, K::Char('A')) => Some(C::SelectAllRows),
         (true, false, _, K::Char('C')) => Some(C::Copy),
         (true, true, _, K::Char('C')) => Some(C::CopySelectedPath),
         (true, false, _, K::Char('X')) => Some(C::Cut),
@@ -97,6 +112,8 @@ pub fn resolve_shortcut(ev: KeyEvent) -> Option<ShortcutCommand> {
         // --- Result navigation ---
         (false, false, false, K::Up) => Some(C::MoveSelection(-1)),
         (false, false, false, K::Down) => Some(C::MoveSelection(1)),
+        (false, true, false, K::Up) => Some(C::ExtendSelection(-1)),
+        (false, true, false, K::Down) => Some(C::ExtendSelection(1)),
         (false, false, false, K::PageUp) => Some(C::PageMove(-1)),
         (false, false, false, K::PageDown) => Some(C::PageMove(1)),
         (true, false, _, K::Home) => Some(C::JumpToStart),

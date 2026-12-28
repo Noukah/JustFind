@@ -165,6 +165,106 @@ pub fn find_query_match_ranges(name: &str, query: &str) -> Vec<(usize, usize)> {
         }
     }
 
+    merge_ranges(ranges)
+}
+
+/// Finds UTF-8-safe, merged byte ranges inside `display_path` matching positive `Path` and
+/// `Drive` terms parsed by `Query::parse` (respects `case:`, quotes, `!`, and `|`).
+pub fn find_path_match_ranges(display_path: &str, query: &str) -> Vec<(usize, usize)> {
+    use file_index_core::ipc::FilterKind;
+    use file_index_core::query::{Query, TermKind};
+
+    if display_path.is_empty() || query.is_empty() {
+        return Vec::new();
+    }
+    let parsed = Query::parse(query, FilterKind::All);
+    if !parsed.has_positive_path_clause() && parsed.required_drive().is_none() {
+        return Vec::new();
+    }
+
+    let path_chars: Vec<(usize, char)> = display_path.char_indices().collect();
+    let path_raw: Vec<char> = path_chars.iter().map(|&(_, c)| c).collect();
+    let path_folded: Vec<char> = path_raw
+        .iter()
+        .map(|&c| file_index_core::text::fold_latin_char(c))
+        .collect();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+
+    let push_needle = |needle: &str, case_sensitive: bool, out: &mut Vec<(usize, usize)>| {
+        let cleaned = needle.trim_matches(|c| c == '*' || c == '?');
+        if cleaned.is_empty() {
+            return;
+        }
+        let needle_chars: Vec<char> = if case_sensitive {
+            cleaned.chars().collect()
+        } else {
+            cleaned
+                .chars()
+                .map(file_index_core::text::fold_latin_char)
+                .collect()
+        };
+        let hay = if case_sensitive {
+            &path_raw
+        } else {
+            &path_folded
+        };
+        if needle_chars.is_empty() || hay.len() < needle_chars.len() {
+            return;
+        }
+        let mut i = 0;
+        while i <= hay.len() - needle_chars.len() {
+            if hay[i..i + needle_chars.len()] == needle_chars[..] {
+                let start = path_chars[i].0;
+                let end = if i + needle_chars.len() < path_chars.len() {
+                    path_chars[i + needle_chars.len()].0
+                } else {
+                    display_path.len()
+                };
+                out.push((start, end));
+                i += needle_chars.len();
+            } else {
+                i += 1;
+            }
+        }
+    };
+
+    for clause in &parsed.clauses {
+        for term in &clause.alts {
+            if term.negated {
+                continue;
+            }
+            match &term.kind {
+                TermKind::Drive(d) => {
+                    let drv = format!("{}:", *d as char);
+                    push_needle(&drv, false, &mut ranges);
+                }
+                TermKind::Path {
+                    pattern,
+                    case_sensitive,
+                    ..
+                } => {
+                    let norm = pattern.replace('/', "\\");
+                    let before = ranges.len();
+                    push_needle(&norm, *case_sensitive, &mut ranges);
+                    if ranges.len() == before {
+                        // Also try trimmed separators and individual segments when `short_parent_path` elided middle dirs.
+                        for seg in norm.split('\\') {
+                            let s = seg.trim_matches(|c| c == '*' || c == '?');
+                            if !s.is_empty() {
+                                push_needle(s, *case_sensitive, &mut ranges);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    merge_ranges(ranges)
+}
+
+fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     if ranges.len() <= 1 {
         return ranges;
     }
