@@ -27,7 +27,8 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
 };
 use windows_service::service::{
-    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
+    ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
     ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
@@ -107,8 +108,27 @@ fn cmd_install() -> Result<(), Box<dyn std::error::Error>> {
         account_name: None, // LocalSystem
         account_password: None,
     };
-    let service = manager.create_service(&service_info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)?;
+    let service = manager.create_service(
+        &service_info,
+        ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
+    )?;
     let _ = service.set_description("Indexador NTFS ($MFT + USN Journal) para búsqueda local de archivos.");
+    // Native Windows SCM recovery: restart automatically in 2s on unexpected exit.
+    let restart_action = ServiceAction {
+        action_type: ServiceActionType::Restart,
+        delay: Duration::from_secs(2),
+    };
+    let _ = service.update_failure_actions(ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![
+            restart_action.clone(),
+            restart_action.clone(),
+            restart_action,
+        ]),
+    });
+    let _ = service.set_failure_actions_on_non_crash_failures(true);
     let _ = service.start(&[OsStr::new("run")]);
 
     println!("Servicio '{SERVICE_NAME}' instalado con arranque automático (SERVICE_AUTO_START).");
@@ -138,7 +158,11 @@ fn cmd_uninstall(purge_config: bool) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(appdata) = std::env::var_os("APPDATA") {
             let dir = PathBuf::from(appdata).join("NtfsFileSearch");
             let _ = std::fs::remove_file(dir.join("config.toml"));
+            let _ = std::fs::remove_file(dir.join("config.toml.bak"));
             let _ = std::fs::remove_file(dir.join("history.txt"));
+            let _ = std::fs::remove_file(dir.join("app_usage.txt"));
+            let _ = std::fs::remove_file(dir.join("crash.log"));
+            let _ = std::fs::remove_file(dir.join("crash_restarts.txt"));
         }
         unsafe {
             let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");

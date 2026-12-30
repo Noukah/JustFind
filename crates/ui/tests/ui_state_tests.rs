@@ -722,3 +722,131 @@ fn multiselect_history_path_highlight_and_export_helpers() {
         "C:\\Docs\\niño, \"final\".txt\r\n"
     );
 }
+
+#[test]
+fn safety_protocols_backup_restart_guard_path_guards_and_ipc_hello() {
+    use desktop_search_ui::crash_guard::allow_auto_restart;
+    use desktop_search_ui::folder_tree::{can_drill_into, is_reserved_windows_name, MAX_FOLDER_DEPTH};
+    use file_index_core::ipc::{decode_frame, encode_frame, ClientRequest, ServiceEvent, IPC_PROTOCOL_VERSION};
+
+    // 1. Auto-restart anti-loop guard: max 2 restarts per 60s window
+    let (ok1, h1) = allow_auto_restart(&[], 100, 60, 2);
+    assert!(ok1 && h1 == vec![100]);
+    let (ok2, h2) = allow_auto_restart(&h1, 120, 60, 2);
+    assert!(ok2 && h2 == vec![100, 120]);
+    let (ok3, h3) = allow_auto_restart(&h2, 130, 60, 2);
+    assert!(!ok3 && h3 == vec![100, 120]);
+    let (ok4, h4) = allow_auto_restart(&h3, 180, 60, 2);
+    assert!(ok4 && h4 == vec![120, 180]);
+
+    // 2. Reserved Windows device names & cycle/depth guards
+    assert!(is_reserved_windows_name("CON"));
+    assert!(is_reserved_windows_name("nul.txt"));
+    assert!(is_reserved_windows_name("com1"));
+    assert!(is_reserved_windows_name(r"\\.\PhysicalDrive0"));
+    assert!(!is_reserved_windows_name("console.rs"));
+    assert!(!is_reserved_windows_name("document.pdf"));
+    assert!(!can_drill_into(r"C:\Docs", &[], r"C:\Docs"));
+    assert!(!can_drill_into(r"C:\Docs", &[r"C:\Docs\Sub".into()], r"C:\Docs\Sub\"));
+    let deep: Vec<String> = (0..MAX_FOLDER_DEPTH).map(|i| format!(r"C:\d{i}")).collect();
+    assert!(!can_drill_into(r"C:\root", &deep, r"C:\root\next"));
+    assert!(can_drill_into(r"C:\Docs", &[r"C:\Docs".into()], r"C:\Docs\Sub"));
+
+    // 3. Config `.toml.bak` backup creation and automatic fallback recovery
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let cfg = AppConfig {
+        close_exits_app: true,
+        ..Default::default()
+    };
+    cfg.save_to(&cfg_path).unwrap();
+    // Second save creates `.toml.bak` from the previous valid config
+    cfg.save_to(&cfg_path).unwrap();
+    let bak_path = cfg_path.with_extension("toml.bak");
+    assert!(bak_path.exists());
+    // Corrupt primary file -> loader recovers from `.toml.bak`
+    std::fs::write(&cfg_path, ":::corrupted toml:::").unwrap();
+    let recovered = AppConfig::load_from(&cfg_path);
+    assert!(recovered.close_exits_app);
+
+    // 4. IPC Hello / HelloReply handshake roundtrip
+    let req_bytes = encode_frame(&ClientRequest::Hello { version: IPC_PROTOCOL_VERSION }).unwrap();
+    let decoded_req: ClientRequest = decode_frame(&req_bytes[4..]).unwrap();
+    assert_eq!(decoded_req, ClientRequest::Hello { version: IPC_PROTOCOL_VERSION });
+    let rep_bytes = encode_frame(&ServiceEvent::HelloReply {
+        version: IPC_PROTOCOL_VERSION,
+        compatible: true,
+    })
+    .unwrap();
+    let decoded_rep: ServiceEvent = decode_frame(&rep_bytes[4..]).unwrap();
+    assert_eq!(
+        decoded_rep,
+        ServiceEvent::HelloReply {
+            version: IPC_PROTOCOL_VERSION,
+            compatible: true,
+        }
+    );
+}
+
+#[test]
+fn app_launcher_hybrid_prefix_store_and_frecency() {
+    use desktop_search_ui::apps::{
+        match_apps, normalize_app_prefix, parse_app_prefix, AppUsageTracker, InstalledApp,
+        MAX_HYBRID_APPS,
+    };
+    use file_index_core::relevance::is_noisy_executable;
+
+    // 1. Configurable prefix parsing & normalization
+    assert_eq!(parse_app_prefix("> spotify", ">"), Some("spotify"));
+    assert_eq!(parse_app_prefix("  @calc", "@"), Some("calc"));
+    assert_eq!(parse_app_prefix("spotify", ">"), None);
+    assert_eq!(parse_app_prefix(">", ">"), Some(""));
+    assert_eq!(normalize_app_prefix("   "), ">");
+    assert_eq!(normalize_app_prefix("  app: "), "app:");
+
+    // 2. Noisy installer/uninstaller detection
+    assert!(is_noisy_executable("uninstall.exe"));
+    assert!(is_noisy_executable("vc_redist.x64.exe"));
+    assert!(is_noisy_executable("crashhandler64.exe"));
+    assert!(!is_noisy_executable("Spotify.exe"));
+    assert!(!is_noisy_executable("VALORANT.exe"));
+
+    // 3. Hybrid vs app-only matching + acronym + Store apps + frecency boost
+    let catalog = vec![
+        InstalledApp::new("Blender".into(), "Blender.App".into(), false),
+        InstalledApp::new("Blender 4.2".into(), "Blender42.App".into(), false),
+        InstalledApp::new("Blend Studio".into(), "BlendStudio.Store!App".into(), true),
+        InstalledApp::new("Visual Studio Code".into(), "VSCode.App".into(), false),
+        InstalledApp::new("Calculadora".into(), "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(), true),
+    ];
+
+    let mut usage = AppUsageTracker::default();
+    let now = 1_800_000_000u64;
+
+    // Hybrid mode returns at most MAX_HYBRID_APPS (2) strong hits
+    let hybrid = match_apps(&catalog, "blend", &usage, now, 10, true);
+    assert_eq!(hybrid.len(), MAX_HYBRID_APPS);
+    assert_eq!(hybrid[0].name, "Blender");
+
+    // Acronym search matches "Visual Studio Code"
+    let acro = match_apps(&catalog, "vsc", &usage, now, 10, true);
+    assert_eq!(acro[0].name, "Visual Studio Code");
+
+    // Microsoft Store app launches cleanly in app-only mode (`>` empty lists all)
+    let all_apps = match_apps(&catalog, "", &usage, now, 50, false);
+    assert_eq!(all_apps.len(), catalog.len());
+
+    // Frecency pushes repeatedly launched app to #1
+    for _ in 0..5 {
+        usage.record_launch("BlendStudio.Store!App", now);
+    }
+    let boosted = match_apps(&catalog, "blend", &usage, now, 10, false);
+    assert_eq!(boosted[0].name, "Blend Studio");
+
+    // Persistence roundtrip
+    let dir = tempfile::tempdir().unwrap();
+    let usage_path = dir.path().join("app_usage.txt");
+    usage.save_to(&usage_path).unwrap();
+    let loaded = AppUsageTracker::load_from(&usage_path);
+    assert!(loaded.frecency_score("BlendStudio.Store!App", now) > 10.0);
+}

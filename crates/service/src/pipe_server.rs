@@ -1,6 +1,6 @@
 use crate::store::MultiVolumeStore;
 use file_index_core::ipc::{
-    decode_frame, encode_frame, ClientRequest, ServiceEvent, MAX_FRAME_BYTES,
+    decode_frame, encode_frame, ClientRequest, ServiceEvent, IPC_PROTOCOL_VERSION, MAX_FRAME_BYTES,
 };
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -95,6 +95,10 @@ impl ServerContext {
 
     pub fn handle_request(&self, req: ClientRequest, active_gen: &AtomicU64) -> Option<ServiceEvent> {
         match req {
+            ClientRequest::Hello { version } => Some(ServiceEvent::HelloReply {
+                version: IPC_PROTOCOL_VERSION,
+                compatible: version == IPC_PROTOCOL_VERSION,
+            }),
             ClientRequest::Status => {
                 let s = self.store.read().unwrap();
                 Some(ServiceEvent::StatusReply {

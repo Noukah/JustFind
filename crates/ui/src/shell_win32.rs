@@ -1,4 +1,6 @@
 use desktop_search_ui::config::HotkeyConfig;
+use desktop_search_ui::crash_guard;
+use desktop_search_ui::folder_tree::is_reserved_windows_name;
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -30,13 +32,13 @@ use windows::Win32::UI::Shell::{
     ShellExecuteW, CMINVOKECOMMANDINFOEX, CMF_NORMAL, SEE_MASK_UNICODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreatePopupMenu, DestroyMenu, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx,
-    GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM,
-    WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    AppendMenuW, BringWindowToTop, CreatePopupMenu, DestroyMenu, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible,
+    PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenuEx, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, MF_STRING, SWP_FRAMECHANGED,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 thread_local! {
@@ -51,7 +53,47 @@ fn to_wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
+fn is_unsafe_device_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.starts_with(r"\\.\") {
+        return true;
+    }
+    let name = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    !name.is_empty() && is_reserved_windows_name(name)
+}
+
+pub fn open_folder_in_explorer(hwnd: HWND, path: &str) -> Result<(), String> {
+    if path.trim().starts_with(r"\\.\") {
+        return Err(format!("Ruta de dispositivo no permitida: {path}"));
+    }
+    let verb = to_wide("open");
+    let exe = to_wide("explorer.exe");
+    let args = to_wide(&format!("\"{path}\""));
+    let res = unsafe {
+        ShellExecuteW(
+            hwnd,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(exe.as_ptr()),
+            PCWSTR(args.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOW,
+        )
+    };
+    let code = res.0 as isize;
+    if code <= 32 {
+        Err(format!("No se pudo abrir en el Explorador ({code}): {path}"))
+    } else {
+        Ok(())
+    }
+}
+
 pub fn open_file(hwnd: HWND, path: &str) -> Result<(), String> {
+    if is_unsafe_device_path(path) {
+        return Err(format!("Ruta reservada de Windows bloqueada: {path}"));
+    }
     let verb = to_wide("open");
     let file = to_wide(path);
     let dir = std::path::Path::new(path)
@@ -72,6 +114,16 @@ pub fn open_file(hwnd: HWND, path: &str) -> Result<(), String> {
         )
     };
     let code = res.0 as isize;
+    if code == 5 {
+        // On protected Windows folders (e.g. `C:\Windows\Prefetch`) or restricted files,
+        // delegate to Explorer so Windows shows its native permission / admin prompt.
+        let p = std::path::Path::new(path);
+        if p.is_dir() {
+            return open_folder_in_explorer(hwnd, path);
+        }
+        reveal_in_folder(hwnd, path);
+        return Ok(());
+    }
     if code <= 32 {
         let msg = match code {
             2 | 3 => format!("Archivo o ruta no encontrada: {path}"),
@@ -133,7 +185,52 @@ pub fn handle_context_menu_msg(
     handled
 }
 
-pub fn show_context_menu(hwnd: HWND, path: &str) -> Result<(), String> {
+/// Lightweight safe fallback menu when a third-party shell extension fails or throws.
+fn show_basic_context_menu(hwnd: HWND, path: &str) -> Result<(), String> {
+    unsafe {
+        let hmenu = CreatePopupMenu().map_err(|e| format!("CreatePopupMenu falló: {e}"))?;
+        let lbl_open = to_wide("Abrir");
+        let lbl_reveal = to_wide("Abrir ubicación en Explorador");
+        let lbl_copy = to_wide("Copiar ruta");
+        let _ = AppendMenuW(hmenu, MF_STRING, 1, PCWSTR(lbl_open.as_ptr()));
+        let _ = AppendMenuW(hmenu, MF_STRING, 2, PCWSTR(lbl_reveal.as_ptr()));
+        let _ = AppendMenuW(hmenu, MF_STRING, 3, PCWSTR(lbl_copy.as_ptr()));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenuEx(
+            hmenu,
+            (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(hmenu);
+
+        if cmd.as_bool() {
+            match cmd.0 {
+                1 => {
+                    let _ = if std::path::Path::new(path).is_dir() {
+                        open_folder_in_explorer(hwnd, path)
+                    } else {
+                        open_file(hwnd, path)
+                    };
+                }
+                2 => reveal_in_folder(hwnd, path),
+                3 => {
+                    let _ = set_clipboard_text(hwnd, path);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn show_shell_context_menu_inner(hwnd: HWND, path: &str) -> Result<(), String> {
     unsafe {
         let wide = to_wide(path);
         let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
@@ -199,6 +296,29 @@ pub fn show_context_menu(hwnd: HWND, path: &str) -> Result<(), String> {
         let _ = DestroyMenu(hmenu);
         CoTaskMemFree(Some(pidl as *const _));
         Ok(())
+    }
+}
+
+/// Opens the native Shell context menu with panic/error isolation, automatically falling back
+/// to a safe built-in menu (`Abrir`, `Abrir ubicación`, `Copiar ruta`) if a third-party DLL fails.
+pub fn show_context_menu(hwnd: HWND, path: &str) -> Result<(), String> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        show_shell_context_menu_inner(hwnd, path)
+    }));
+    match outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            ACTIVE_CM2.with(|c| *c.borrow_mut() = None);
+            ACTIVE_CM3.with(|c| *c.borrow_mut() = None);
+            crash_guard::append_crash_log("CTXMENU", &format!("{path}: {e}"));
+            show_basic_context_menu(hwnd, path)
+        }
+        Err(_) => {
+            ACTIVE_CM2.with(|c| *c.borrow_mut() = None);
+            ACTIVE_CM3.with(|c| *c.borrow_mut() = None);
+            crash_guard::append_crash_log("CTXMENU_PANIC", path);
+            show_basic_context_menu(hwnd, path)
+        }
     }
 }
 

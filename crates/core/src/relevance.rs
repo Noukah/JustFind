@@ -248,6 +248,18 @@ pub fn score_path_for_query(parent_path: &str, explicit_path_scope: bool) -> (i3
         return (-25, 1);
     }
 
+    const APP_MARKERS_ASCII: &[&[u8]] = &[
+        b"\\start menu\\programs\\",
+        b"\\steamapps\\common\\",
+        b"\\appdata\\local\\programs\\",
+    ];
+    if APP_MARKERS_ASCII
+        .iter()
+        .any(|m| path_has_marker(pb, ends_slash, m))
+    {
+        return (38, 0);
+    }
+
     const USER_MARKERS_ASCII: &[&[u8]] = &[
         b"\\desktop\\",
         b"\\escritorio\\",
@@ -336,7 +348,35 @@ pub fn classify_match_relevance(
     classify_match_relevance_scoped(name, parent_path, is_dir, query, false)
 }
 
+/// Returns `true` for installer, uninstaller, updater, redist, or helper executables
+/// that should never outrank real apps or user files.
+pub fn is_noisy_executable(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if !(lower.ends_with(".exe") || lower.ends_with(".msi")) {
+        return false;
+    }
+    const NOISY_EXE_MARKERS: &[&str] = &[
+        "uninstall",
+        "unins000",
+        "unins001",
+        "vcredist",
+        "vc_redist",
+        "dxsetup",
+        "crashhandler",
+        "crashpad",
+        "crashreport",
+        "updater",
+        "update_helper",
+        "bootstrapper",
+        "redist",
+    ];
+    NOISY_EXE_MARKERS.iter().any(|m| lower.contains(m))
+}
+
 fn classify_file_kind(name: &str) -> u8 {
+    if is_noisy_executable(name) {
+        return 3;
+    }
     let Some((_, ext_raw)) = name.rsplit_once('.') else {
         return 1;
     };
@@ -354,7 +394,7 @@ fn classify_file_kind(name: &str) -> u8 {
         // 3: Technical / noise files
         "dll" | "sys" | "dat" | "log" | "mui" | "tmp" | "bak" | "etl" | "pak" | "cat"
         | "manifest" | "pdb" | "obj" | "cache" | "lock" | "o" | "so" | "dylib" => 3,
-        // 1: Normal / executable / other files
+        // 1: Normal / executable / shortcut / other files
         _ => 1,
     }
 }

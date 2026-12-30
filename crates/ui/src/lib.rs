@@ -1,4 +1,6 @@
+pub mod apps;
 pub mod config;
+pub mod crash_guard;
 pub mod export;
 pub mod folder_tree;
 pub mod format_helpers;

@@ -1,5 +1,6 @@
 use file_index_core::ipc::{
-    decode_frame, encode_frame, ClientRequest, ServiceEvent, MAX_FRAME_BYTES, PIPE_NAME,
+    decode_frame, encode_frame, ClientRequest, ServiceEvent, IPC_PROTOCOL_VERSION,
+    MAX_FRAME_BYTES, PIPE_NAME,
 };
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -183,7 +184,12 @@ fn run_client_loop(
         let _ = msg_tx.send(PipeMsg::Connected);
         notify_ui(hwnd_raw);
 
-        // Request initial status
+        // Protocol handshake + initial status
+        if let Ok(hello) = encode_frame(&ClientRequest::Hello {
+            version: IPC_PROTOCOL_VERSION,
+        }) {
+            let _ = write_all_ov(h, &hello);
+        }
         if let Ok(frame) = encode_frame(&ClientRequest::Status) {
             let _ = write_all_ov(h, &frame);
         }

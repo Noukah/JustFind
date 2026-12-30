@@ -15,8 +15,59 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_USER};
 
 pub const MAX_INLINE_CHILDREN: usize = 200;
+pub const MAX_FOLDER_DEPTH: usize = 32;
 pub const DEFAULT_INLINE_VISIBLE: usize = 9;
 pub const WM_FOLDER_TREE_READY: u32 = WM_USER + 7;
+
+/// Returns `true` for reserved Windows DOS device names (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`..`COM9`, `LPT1`..`LPT9`, with or without extensions) and device prefixes (`\\.\`).
+pub fn is_reserved_windows_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.starts_with(r"\\.\") {
+        return true;
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Checks whether drilling into `next_path` would exceed `MAX_FOLDER_DEPTH` or form a cycle.
+pub fn can_drill_into(origin_path: &str, parent_stack: &[String], next_path: &str) -> bool {
+    if parent_stack.len() >= MAX_FOLDER_DEPTH || next_path.starts_with(r"\\.\") {
+        return false;
+    }
+    let next_norm = next_path.trim_end_matches(['\\', '/']);
+    if next_norm.eq_ignore_ascii_case(origin_path.trim_end_matches(['\\', '/'])) {
+        return false;
+    }
+    !parent_stack
+        .iter()
+        .any(|p| p.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(next_norm))
+}
 
 #[derive(Clone, Debug)]
 pub struct InlineChildRow {
@@ -294,7 +345,7 @@ fn enumerate_dir_depth1(
                         .position(|&c| c == 0)
                         .unwrap_or(data.cFileName.len());
                     let name = String::from_utf16_lossy(&data.cFileName[..len]);
-                    if name != "." && name != ".." {
+                    if name != "." && name != ".." && !is_reserved_windows_name(&name) {
                         if children.len() >= MAX_INLINE_CHILDREN {
                             has_more = true;
                             break;

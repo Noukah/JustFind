@@ -1,3 +1,6 @@
+use crate::apps::{
+    match_apps, now_unix_secs, parse_app_prefix, AppUsageTracker, InstalledApp,
+};
 use crate::config::QueryHistory;
 use crate::folder_tree::ExpandedFolder;
 use file_index_core::ipc::{FilterKind, ResultRow, SortColumn, SortOrder};
@@ -157,6 +160,12 @@ pub struct AppState {
     pub expanded_folder: Option<ExpandedFolder>,
     pub selected_paths: BTreeSet<String>,
     pub row_selection_anchor: Option<usize>,
+    pub app_catalog: Vec<InstalledApp>,
+    pub app_rows: Vec<InstalledApp>,
+    pub app_usage: AppUsageTracker,
+    pub app_mode: bool,
+    pub selected_app: Option<usize>,
+    pub editing_app_prefix: bool,
     pub history: QueryHistory,
     pub history_open: bool,
     pub history_index: usize,
@@ -223,6 +232,12 @@ impl AppState {
             expanded_folder: None,
             selected_paths: BTreeSet::new(),
             row_selection_anchor: None,
+            app_catalog: Vec::new(),
+            app_rows: Vec::new(),
+            app_usage: AppUsageTracker::default(),
+            app_mode: false,
+            selected_app: None,
+            editing_app_prefix: false,
             history: QueryHistory::default(),
             history_open: false,
             history_index: 0,
@@ -304,24 +319,36 @@ impl AppState {
         true
     }
 
-    /// Updates the floating bar target height to fit the current result count (`1..=9` rows).
+    pub fn needs_height_anim(&self) -> bool {
+        (self.anim_height - self.anim_target).abs() >= 0.5
+    }
+
+    /// Updates the floating bar target height to fit the current state (`history`, compact, or `1..=9` rows).
+    /// Returns `true` whenever a height animation is active or needs to start.
     pub fn sync_floating_height(&mut self) -> bool {
         if self.mode != WindowMode::FloatingBar {
             return false;
         }
-        if self.history_open && !self.history.entries.is_empty() {
-            return self.start_height_anim(self.floating_history_height(), EXPAND_DURATION_MS);
-        }
-        if self.query.is_empty() {
-            return self.start_height_anim(FLOATING_COMPACT_H, COLLAPSE_DURATION_MS);
-        }
-        let target = floating_target_height(self.rows.len());
-        let dur = if target > self.anim_height {
-            EXPAND_DURATION_MS
+        let (target, dur) = if self.history_open && !self.history.entries.is_empty() {
+            (self.floating_history_height(), EXPAND_DURATION_MS)
+        } else if self.query.is_empty() {
+            (FLOATING_COMPACT_H, COLLAPSE_DURATION_MS)
         } else {
-            COLLAPSE_DURATION_MS
+            let total_vis = if self.app_mode {
+                self.app_rows.len()
+            } else {
+                self.app_rows.len() + self.rows.len()
+            };
+            let t = floating_target_height(total_vis);
+            let d = if t > self.anim_height {
+                EXPAND_DURATION_MS
+            } else {
+                COLLAPSE_DURATION_MS
+            };
+            (t, d)
         };
-        self.start_height_anim(target, dur)
+        let started = self.start_height_anim(target, dur);
+        started || self.needs_height_anim()
     }
 
     pub fn tick_animation(&mut self, dt_ms: f32) -> bool {
@@ -440,6 +467,42 @@ impl AppState {
             .copied()
     }
 
+    /// Recomputes `app_mode` and `app_rows` for the current `query` using the user's `prefix`.
+    pub fn refresh_app_matches(&mut self, prefix: &str, max_app_only: usize) {
+        let now = now_unix_secs();
+        if let Some(rest) = parse_app_prefix(&self.query, prefix) {
+            self.app_mode = true;
+            self.app_rows =
+                match_apps(&self.app_catalog, rest, &self.app_usage, now, max_app_only, false);
+            if self.app_rows.is_empty() {
+                self.selected_app = None;
+            } else if self.selected_app.is_none_or(|i| i >= self.app_rows.len()) {
+                self.selected_app = Some(0);
+            }
+        } else {
+            self.app_mode = false;
+            self.app_rows = match_apps(
+                &self.app_catalog,
+                &self.query,
+                &self.app_usage,
+                now,
+                crate::apps::MAX_HYBRID_APPS,
+                true,
+            );
+            if self.app_rows.is_empty() {
+                self.selected_app = None;
+            } else if !self.has_user_selection {
+                self.selected_app = Some(0);
+            } else if self.selected_app.is_some_and(|i| i >= self.app_rows.len()) {
+                self.selected_app = Some(self.app_rows.len() - 1);
+            }
+        }
+    }
+
+    pub fn active_app(&self) -> Option<&InstalledApp> {
+        self.selected_app.and_then(|i| self.app_rows.get(i))
+    }
+
     /// Returns the active path (selected inline child if any, otherwise selected `ResultRow`).
     pub fn selected_active_path(&self) -> Option<String> {
         if let Some(exp) = &self.expanded_folder {
@@ -450,6 +513,20 @@ impl AppState {
             }
         }
         self.selected_full_path()
+    }
+
+    /// Returns whether the currently active selection is a directory.
+    pub fn selected_active_is_dir(&self) -> bool {
+        if let Some(exp) = &self.expanded_folder {
+            if let Some(ci) = exp.selected_child {
+                if let Some(child) = exp.children.get(ci) {
+                    return child.is_dir;
+                }
+            }
+        }
+        self.rows
+            .get(self.selected_row)
+            .is_some_and(|r| r.is_dir)
     }
 
     pub fn select_single_path(&mut self, path: String, row_idx: Option<usize>) {
@@ -662,6 +739,10 @@ impl AppState {
     }
 
     pub fn on_escape(&mut self) -> UiAction {
+        if self.editing_app_prefix {
+            self.editing_app_prefix = false;
+            return UiAction::None;
+        }
         if self.capturing_hotkey.is_some() {
             self.capturing_hotkey = None;
             return UiAction::None;
@@ -780,6 +861,9 @@ impl AppState {
                 self.cursor_pos = 0;
                 self.sel_anchor = None;
                 self.selected_row = 0;
+                self.selected_app = None;
+                self.app_rows.clear();
+                self.app_mode = false;
                 self.scroll_offset = 0;
                 self.anim_height = FLOATING_COMPACT_H;
                 self.anim_target = FLOATING_COMPACT_H;
@@ -795,6 +879,41 @@ impl AppState {
     }
 
     pub fn move_selection(&mut self, delta: isize) {
+        self.action_focus = RowActionFocus::None;
+        let app_len = self.app_rows.len();
+        if self.app_mode {
+            if app_len == 0 {
+                self.selected_app = None;
+                return;
+            }
+            let cur = self.selected_app.unwrap_or(0) as isize;
+            let next = (cur + delta).clamp(0, (app_len - 1) as isize) as usize;
+            self.selected_app = Some(next);
+            self.has_user_selection = true;
+            return;
+        }
+        if let Some(ai) = self.selected_app {
+            if delta > 0 {
+                if ai + 1 < app_len {
+                    self.selected_app = Some(ai + 1);
+                } else if !self.rows.is_empty() {
+                    self.selected_app = None;
+                    self.selected_row = 0;
+                    self.row_selection_anchor = Some(0);
+                    self.selected_paths.clear();
+                }
+            } else if delta < 0 && ai > 0 {
+                self.selected_app = Some(ai - 1);
+            }
+            self.has_user_selection = true;
+            return;
+        }
+        if delta < 0 && self.selected_row == 0 && app_len > 0 {
+            self.selected_app = Some(app_len - 1);
+            self.selected_paths.clear();
+            self.has_user_selection = true;
+            return;
+        }
         if self.rows.is_empty() {
             self.selected_row = 0;
             return;
@@ -805,7 +924,6 @@ impl AppState {
         self.row_selection_anchor = Some(next);
         self.selected_paths.clear();
         self.has_user_selection = true;
-        self.action_focus = RowActionFocus::None;
     }
 
     pub fn step_action_focus(&mut self, dir: isize) -> bool {

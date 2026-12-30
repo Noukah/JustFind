@@ -5,6 +5,7 @@ use thiserror::Error;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\ntfs_index_ipc";
 pub const MAX_FRAME_BYTES: usize = 1_048_576; // 1 MiB
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilterKind {
@@ -74,6 +75,9 @@ pub enum ClientRequest {
         omit_patterns: Vec<String>,
         max_rows: u32,
     },
+    Hello {
+        version: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +116,10 @@ pub enum ServiceEvent {
     ExportChunk {
         rows: Vec<ResultRow>,
         done: bool,
+    },
+    HelloReply {
+        version: u32,
+        compatible: bool,
     },
 }
 

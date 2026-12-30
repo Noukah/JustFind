@@ -1,5 +1,6 @@
 use crate::color_picker::ColorPickerCache;
-use crate::icons::IconSet;
+use crate::icons::{should_fetch_real_file_icon, IconSet, RealIconCache};
+use desktop_search_ui::apps::find_app_match_ranges;
 use desktop_search_ui::folder_tree::{project_rows, DisplayRow, DEFAULT_INLINE_VISIBLE};
 use desktop_search_ui::metadata::{format_attributes, format_size, MetadataCache};
 use file_index_core::ipc::FilterKind;
@@ -50,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, UpdateLayeredWindow
 
 pub const ROW_HEIGHT_MAIN: f32 = 32.0;
 pub const ROW_HEIGHT_FLOAT: f32 = FLOATING_ROW_H;
-pub const SETTINGS_CONTENT_H: f32 = 584.0;
+pub const SETTINGS_CONTENT_H: f32 = 658.0;
 
 pub fn format_folder_count(files: u64, dirs: u64, s: &Strings) -> String {
     match (files, dirs) {
@@ -142,6 +143,7 @@ pub enum HitTarget {
     ColHeader(TableColumn),
     ColDivider(usize), // index between visible col[i] and col[i + 1]
     ResultRow(usize),
+    AppRow(usize),
     RowSelectMargin(usize),
     FolderExpandToggle(usize),
     InlineBackRow,
@@ -175,6 +177,8 @@ pub enum HitTarget {
     SettingsPreviewHotkey,
     SettingsTogglePreviewFollow,
     SettingsToggleStartup,
+    SettingsToggleCloseExits,
+    SettingsAppPrefix,
     SettingsOpenFloating,
     SettingsClose,
     InfoBarName,
@@ -530,6 +534,7 @@ impl Renderer {
         cfg: &AppConfig,
         strings: &Strings,
         meta: &MetadataCache,
+        real_icons: &RealIconCache,
         width_dip: f32,
         height_dip: f32,
         hover: HitTarget,
@@ -550,6 +555,7 @@ impl Renderer {
                     cfg,
                     strings,
                     meta,
+                    real_icons,
                     width_dip,
                     height_dip,
                     hover,
@@ -582,6 +588,7 @@ impl Renderer {
         cfg: &AppConfig,
         strings: &Strings,
         meta: &MetadataCache,
+        real_icons: &RealIconCache,
         toast_text: Option<&str>,
         hover: HitTarget,
     ) {
@@ -703,6 +710,7 @@ impl Renderer {
                     cfg,
                     strings,
                     meta,
+                    real_icons,
                     toast_text,
                     hover,
                     card_h,
@@ -749,6 +757,7 @@ impl Renderer {
         cfg: &AppConfig,
         strings: &Strings,
         meta: &MetadataCache,
+        real_icons: &RealIconCache,
         w: f32,
         h: f32,
         hover: HitTarget,
@@ -1103,7 +1112,12 @@ impl Renderer {
         };
         self.last_max_inline_visible = max_inline_visible;
         let projected = project_rows(&state.rows, state.expanded_folder.as_ref(), max_inline_visible);
-        let use_static_sel = state.expanded_folder.is_some() || state.selected_paths.len() > 1;
+        let use_static_sel =
+            state.expanded_folder.is_some() || state.selected_paths.len() > 1 || !state.app_rows.is_empty();
+
+        let app_vis = state.app_rows.len().min(draw_rows);
+        let file_list_top = list_top + (app_vis as f32) * ROW_HEIGHT_MAIN;
+        let file_draw_rows = draw_rows.saturating_sub(app_vis);
 
         unsafe {
             self.target.PushAxisAlignedClip(
@@ -1111,9 +1125,109 @@ impl Renderer {
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
         }
-        // Smooth sliding selection highlight (suppressed when folder_tree is expanded or multi-selecting)
-        if !use_static_sel && !state.rows.is_empty() && state.selected_row < draw_rows {
-            let sel_y = list_top + state.anim_sel_row * ROW_HEIGHT_MAIN;
+
+        // Draw matched Windows / Store / game apps at the top (hybrid mode or `>` app-only mode).
+        for (ai, app) in state.app_rows.iter().take(app_vis).enumerate() {
+            let ry = list_top + (ai as f32) * ROW_HEIGHT_MAIN;
+            if ry >= list_top + list_h {
+                break;
+            }
+            let row_r = RectF { x: table_x, y: ry, w: table_w, h: ROW_HEIGHT_MAIN - 2.0 };
+            let is_sel = state.selected_app == Some(ai);
+            let is_hov = hover == HitTarget::AppRow(ai);
+            if is_sel {
+                self.fill_rounded(row_r, 6.0, &b_sel);
+            } else if is_hov {
+                self.fill_rounded(row_r, 6.0, &b_hov);
+            }
+            let app_key = format!("app:{}", app.aumid.to_ascii_lowercase());
+            let app_parse = format!(r"shell:AppsFolder\{}", app.aumid);
+            let app_bmp = self
+                .icons
+                .get_real_icon(&self.target, real_icons, &app_key, &app_parse)
+                .or_else(|| {
+                    self.icons.get_system_icon(
+                        &self.target,
+                        if app.is_store_app { "app.msix" } else { "app.exe" },
+                        false,
+                    )
+                });
+            if let Some(sys_bmp) = app_bmp {
+                self.draw_icon(
+                    &sys_bmp,
+                    RectF {
+                        x: table_x + 20.0,
+                        y: row_r.y + (row_r.h - 16.0) * 0.5,
+                        w: 16.0,
+                        h: 16.0,
+                    },
+                    1.0,
+                );
+            }
+            let badge = if app.is_store_app {
+                strings.app_store_badge
+            } else {
+                strings.app_badge
+            };
+            let bw = (self.measure_text_width(badge, &self.fmt_badge, 60.0, 16.0) + 12.0).clamp(32.0, 58.0);
+            let br = RectF {
+                x: table_right - bw - 8.0,
+                y: row_r.y + (row_r.h - 17.0) * 0.5,
+                w: bw,
+                h: 17.0,
+            };
+            if let Some(bg) = b_match_bg.as_ref() {
+                self.fill_rounded(br, 4.0, bg);
+            }
+            self.draw_text(
+                badge,
+                &self.fmt_badge,
+                RectF { x: br.x + 6.0, y: br.y, w: br.w - 8.0, h: br.h },
+                &b_acc,
+            );
+            let name_x = table_x + 42.0;
+            let name_w = (br.x - name_x - 12.0).max(40.0);
+            let match_br = if is_sel { b_match_sel_bg.as_ref() } else { b_match_bg.as_ref() };
+            if let Some(b_m) = match_br {
+                for (m0, m1) in find_app_match_ranges(&app.name, &state.query, &cfg.app_prefix) {
+                    let x0 = name_x + self.measure_text_width(&app.name[..m0], &self.fmt_row, name_w, row_r.h);
+                    let x1 = name_x + self.measure_text_width(&app.name[..m1], &self.fmt_row, name_w, row_r.h);
+                    let hw = (x1 - x0).max(2.0).min((name_x + name_w) - x0);
+                    if hw > 0.0 {
+                        self.fill_rounded(
+                            RectF { x: x0 - 1.0, y: row_r.y + 6.0, w: hw + 2.0, h: row_r.h - 12.0 },
+                            3.0,
+                            b_m,
+                        );
+                    }
+                }
+            }
+            self.draw_text(
+                &app.name,
+                &self.fmt_row,
+                RectF { x: name_x, y: row_r.y, w: name_w, h: row_r.h },
+                &b_txt,
+            );
+            self.hit_boxes.push((row_r, HitTarget::AppRow(ai)));
+        }
+
+        if state.app_mode && state.app_rows.is_empty() {
+            self.draw_text(
+                strings.app_no_results,
+                &self.fmt_row,
+                RectF { x: table_x + 20.0, y: list_top, w: table_w - 40.0, h: ROW_HEIGHT_MAIN },
+                &b_sub,
+            );
+        }
+
+        // Smooth sliding selection highlight (suppressed when folder_tree is expanded, multi-selecting, or apps are shown)
+        if !state.app_mode
+            && !use_static_sel
+            && !state.rows.is_empty()
+            && state.selected_app.is_none()
+            && state.selected_row < file_draw_rows
+        {
+            let sel_y = file_list_top + state.anim_sel_row * ROW_HEIGHT_MAIN;
             if sel_y < list_top + list_h && sel_y + ROW_HEIGHT_MAIN > list_top {
                 self.fill_rounded(
                     RectF { x: table_x, y: sel_y, w: table_w, h: ROW_HEIGHT_MAIN - 2.0 },
@@ -1132,8 +1246,9 @@ impl Renderer {
             .map(|(_, x, _)| *x)
             .unwrap_or(table_x);
 
-        for (disp_i, drow) in projected.iter().take(draw_rows).enumerate() {
-            let ry = list_top + (disp_i as f32) * ROW_HEIGHT_MAIN;
+        let proj_iter = if state.app_mode { 0 } else { file_draw_rows };
+        for (disp_i, drow) in projected.iter().take(proj_iter).enumerate() {
+            let ry = file_list_top + (disp_i as f32) * ROW_HEIGHT_MAIN;
             if ry >= list_top + list_h {
                 break;
             }
@@ -1147,7 +1262,9 @@ impl Renderer {
                         .as_ref()
                         .and_then(|e| e.selected_child)
                         .is_some();
-                    let row_selected = if state.selected_paths.len() > 1 {
+                    let row_selected = if state.selected_app.is_some() {
+                        false
+                    } else if state.selected_paths.len() > 1 {
                         is_multi_sel
                     } else {
                         is_multi_sel || (row_idx == state.selected_row && !child_active)
@@ -1226,10 +1343,22 @@ impl Renderer {
                                         }
                                     }
                                 }
-                                if let Some(sys_bmp) = self
-                                    .icons
-                                    .get_system_icon(&self.target, &row.name, row.is_dir)
-                                {
+                                let row_bmp = if should_fetch_real_file_icon(&row.name, row.is_dir) {
+                                    let f_key = format!("file:{}", full_path.to_ascii_lowercase());
+                                    self.icons
+                                        .get_real_icon(&self.target, real_icons, &f_key, &full_path)
+                                        .or_else(|| {
+                                            self.icons.get_system_icon(
+                                                &self.target,
+                                                &row.name,
+                                                row.is_dir,
+                                            )
+                                        })
+                                } else {
+                                    self.icons
+                                        .get_system_icon(&self.target, &row.name, row.is_dir)
+                                };
+                                if let Some(sys_bmp) = row_bmp {
                                     self.draw_icon(
                                         &sys_bmp,
                                         RectF {
@@ -1708,18 +1837,13 @@ impl Renderer {
         unsafe {
             self.target.PopAxisAlignedClip();
         }
-        // Subtle lateral grip affordance when hovering a row's drag-select margin
+        // Subtle left lateral grip affordance when hovering a row's drag-select margin
         if let Some(mry) = hovered_margin_ry {
             let grip_h = (ROW_HEIGHT_MAIN - 14.0).max(12.0);
             let grip_y = mry + (ROW_HEIGHT_MAIN - grip_h) * 0.5;
             if let Ok(b_grip) = self.brush_alpha(&t.accent, 0.85) {
                 self.fill_rounded(
                     RectF { x: (table_x - 6.0).max(2.0), y: grip_y, w: 2.5, h: grip_h },
-                    1.25,
-                    &b_grip,
-                );
-                self.fill_rounded(
-                    RectF { x: table_right + 1.5, y: grip_y, w: 2.5, h: grip_h },
                     1.25,
                     &b_grip,
                 );
@@ -2991,8 +3115,58 @@ impl Renderer {
         self.draw_text(&start_lbl, &self.fmt_info, RectF { x: r_start.x + 4.0, ..r_start }, b_txt);
         self.push_clipped_hit(panel_r, r_start, HitTarget::SettingsToggleStartup);
 
+        // Close button behavior toggle (tray vs full exit)
+        let r_close_mode = RectF { x: mx + 14.0, y: my + 546.0, w: mw - 28.0, h: 22.0 };
+        if hover == HitTarget::SettingsToggleCloseExits {
+            self.fill_rounded(r_close_mode, 5.0, b_hov);
+        }
+        let close_mode_lbl = format!(
+            "[{}] {}",
+            if cfg.close_exits_app { "x" } else { " " },
+            s.settings_close_exits
+        );
+        self.draw_text(
+            &close_mode_lbl,
+            &self.fmt_info,
+            RectF { x: r_close_mode.x + 4.0, ..r_close_mode },
+            b_txt,
+        );
+        self.push_clipped_hit(panel_r, r_close_mode, HitTarget::SettingsToggleCloseExits);
+
+        // App-only prefix setting (default `>`)
+        self.draw_text(
+            s.settings_app_prefix,
+            &self.fmt_badge,
+            RectF { x: mx + 14.0, y: my + 572.0, w: mw - 28.0, h: 16.0 },
+            b_sub,
+        );
+        let r_app_pfx = RectF { x: mx + 14.0, y: my + 590.0, w: mw - 28.0, h: 26.0 };
+        if state.editing_app_prefix {
+            self.fill_rounded(r_app_pfx, 6.0, b_sel);
+            self.stroke_rounded(r_app_pfx, 6.0, b_acc, 1.3);
+        } else {
+            if hover == HitTarget::SettingsAppPrefix {
+                self.fill_rounded(r_app_pfx, 6.0, b_hov);
+            }
+            self.stroke_rounded(r_app_pfx, 6.0, b_border, 0.9);
+        }
+        let pfx_label = if state.editing_app_prefix && cfg.app_prefix.is_empty() {
+            s.settings_app_prefix_prompt.to_string()
+        } else if state.editing_app_prefix {
+            format!("{}|", cfg.app_prefix)
+        } else {
+            cfg.app_prefix.clone()
+        };
+        self.draw_text(
+            &pfx_label,
+            &self.fmt_info,
+            RectF { x: r_app_pfx.x + 8.0, w: (r_app_pfx.w - 16.0).max(20.0), ..r_app_pfx },
+            b_txt,
+        );
+        self.push_clipped_hit(panel_r, r_app_pfx, HitTarget::SettingsAppPrefix);
+
         // Quick action: open floating bar + Close button
-        let r_float = RectF { x: mx + 14.0, y: my + 548.0, w: mw - 114.0, h: 28.0 };
+        let r_float = RectF { x: mx + 14.0, y: my + 622.0, w: mw - 114.0, h: 28.0 };
         if hover == HitTarget::SettingsOpenFloating {
             self.fill_rounded(r_float, 6.0, b_hov);
         }
@@ -3005,7 +3179,7 @@ impl Renderer {
         );
         self.push_clipped_hit(panel_r, r_float, HitTarget::SettingsOpenFloating);
 
-        let r_close = RectF { x: mx + mw - 92.0, y: my + 548.0, w: 78.0, h: 28.0 };
+        let r_close = RectF { x: mx + mw - 92.0, y: my + 622.0, w: 78.0, h: 28.0 };
         self.fill_rounded(r_close, 6.0, b_sel);
         self.draw_text(
             s.settings_close,
@@ -3041,6 +3215,7 @@ impl Renderer {
         cfg: &AppConfig,
         strings: &Strings,
         meta: &MetadataCache,
+        real_icons: &RealIconCache,
         toast_text: Option<&str>,
         hover: HitTarget,
         card_h: f32,
@@ -3401,7 +3576,19 @@ impl Renderer {
                     },
                     &b_sub,
                 );
-            } else if state.rows.is_empty() {
+            } else if state.app_mode && state.app_rows.is_empty() {
+                draw_txt(
+                    strings.app_no_results,
+                    &self.fmt_row,
+                    RectF {
+                        x: 20.0,
+                        y: list_top,
+                        w: FLOATING_W - 40.0,
+                        h: ROW_HEIGHT_FLOAT - 4.0,
+                    },
+                    &b_sub,
+                );
+            } else if !state.app_mode && state.app_rows.is_empty() && state.rows.is_empty() {
                 draw_txt(
                     strings.float_no_results,
                     &self.fmt_row,
@@ -3414,20 +3601,130 @@ impl Renderer {
                     &b_sub,
                 );
             } else {
-                let visible = ((list_h / ROW_HEIGHT_FLOAT).ceil() as usize)
-                    .min(FLOATING_MAX_ROWS)
-                    .min(state.rows.len());
-                let show_sb = state.total_matches > FLOATING_MAX_ROWS as u64;
+                let max_slots = ((list_h / ROW_HEIGHT_FLOAT).ceil() as usize).min(FLOATING_MAX_ROWS);
+                let app_vis = state.app_rows.len().min(max_slots);
+                let visible = if state.app_mode {
+                    0
+                } else {
+                    max_slots.saturating_sub(app_vis).min(state.rows.len())
+                };
+                let show_sb = !state.app_mode && state.total_matches > FLOATING_MAX_ROWS as u64;
                 let row_w = if show_sb {
                     FLOATING_W - 30.0
                 } else {
                     FLOATING_W - 20.0
                 };
-                self.visible_rows = FLOATING_MAX_ROWS;
+                self.visible_rows = FLOATING_MAX_ROWS.saturating_sub(app_vis).max(1);
 
+                for (ai, app) in state.app_rows.iter().take(app_vis).enumerate() {
+                    let ry = list_top + (ai as f32) * ROW_HEIGHT_FLOAT;
+                    let rr = RectF {
+                        x: 10.0,
+                        y: ry,
+                        w: row_w,
+                        h: ROW_HEIGHT_FLOAT - 4.0,
+                    };
+                    let is_sel = state.selected_app == Some(ai);
+                    let is_hov = hover == HitTarget::AppRow(ai);
+                    if is_sel {
+                        fill_rr(rr, 10.0, &b_sel);
+                    } else if is_hov {
+                        fill_rr(rr, 10.0, &b_hov);
+                    }
+                    if let Some(ic) = self.dc_icons.as_mut() {
+                        let app_key = format!("app:{}", app.aumid.to_ascii_lowercase());
+                        let app_parse = format!(r"shell:AppsFolder\{}", app.aumid);
+                        let app_bmp = ic
+                            .get_real_icon(rt, real_icons, &app_key, &app_parse)
+                            .or_else(|| {
+                                ic.get_system_icon(
+                                    rt,
+                                    if app.is_store_app { "app.msix" } else { "app.exe" },
+                                    false,
+                                )
+                            });
+                        if let Some(sys_bmp) = app_bmp {
+                            draw_bmp(
+                                &sys_bmp,
+                                RectF {
+                                    x: rr.x + 12.0,
+                                    y: rr.y + (rr.h - 18.0) * 0.5,
+                                    w: 18.0,
+                                    h: 18.0,
+                                },
+                                1.0,
+                            );
+                        }
+                    }
+                    let badge = if app.is_store_app {
+                        strings.app_store_badge
+                    } else {
+                        strings.app_badge
+                    };
+                    let bw = (self.measure_text_width(badge, &self.fmt_badge, 60.0, 16.0) + 12.0)
+                        .clamp(34.0, 62.0);
+                    let right_edge = rr.x + rr.w - 12.0;
+                    let br = RectF {
+                        x: right_edge - bw,
+                        y: rr.y + 5.0,
+                        w: bw,
+                        h: 16.0,
+                    };
+                    fill_rr(br, 4.0, &b_match_bg);
+                    draw_txt(
+                        badge,
+                        &self.fmt_badge,
+                        RectF { x: br.x + 6.0, y: br.y, w: br.w - 8.0, h: br.h },
+                        &b_acc,
+                    );
+                    let left_x = rr.x + 38.0;
+                    let name_max_w = (br.x - left_x - 10.0).max(60.0);
+                    for (m0, m1) in find_app_match_ranges(&app.name, &state.query, &cfg.app_prefix) {
+                        let x0 = left_x
+                            + self.measure_text_width(&app.name[..m0], &self.fmt_row, name_max_w, 20.0);
+                        let x1 = left_x
+                            + self.measure_text_width(&app.name[..m1], &self.fmt_row, name_max_w, 20.0);
+                        let hw = (x1 - x0).max(2.0).min((left_x + name_max_w) - x0);
+                        if hw > 0.0 {
+                            fill_rr(
+                                RectF { x: x0 - 1.0, y: rr.y + 5.0, w: hw + 2.0, h: 17.0 },
+                                4.0,
+                                &b_match_bg,
+                            );
+                        }
+                    }
+                    draw_txt(
+                        &app.name,
+                        &self.fmt_row,
+                        RectF { x: left_x, y: rr.y + 3.0, w: name_max_w, h: 20.0 },
+                        &b_txt,
+                    );
+                    let sub_lbl = if app.is_store_app {
+                        "Microsoft Store"
+                    } else if strings.info_folder == "Carpeta" {
+                        "Aplicación de Windows"
+                    } else {
+                        "Windows Application"
+                    };
+                    draw_txt(
+                        sub_lbl,
+                        &self.fmt_row_sub,
+                        RectF { x: left_x, y: rr.y + 23.0, w: (right_edge - left_x).max(60.0), h: 16.0 },
+                        &b_sub,
+                    );
+                    self.hit_boxes.push((rr, HitTarget::AppRow(ai)));
+                }
+
+                let file_list_top = list_top + (app_vis as f32) * ROW_HEIGHT_FLOAT;
                 let multi_active = state.selected_paths.len() > 1;
-                if !multi_active && state.selected_row < FLOATING_MAX_ROWS && state.selected_row < state.rows.len() {
-                    let sel_y = list_top + state.anim_sel_row * ROW_HEIGHT_FLOAT;
+                if !state.app_mode
+                    && state.selected_app.is_none()
+                    && app_vis == 0
+                    && !multi_active
+                    && state.selected_row < FLOATING_MAX_ROWS
+                    && state.selected_row < state.rows.len()
+                {
+                    let sel_y = file_list_top + state.anim_sel_row * ROW_HEIGHT_FLOAT;
                     fill_rr(
                         RectF {
                             x: 10.0,
@@ -3441,7 +3738,7 @@ impl Renderer {
                 }
 
                 for (i, row) in state.rows.iter().take(visible).enumerate() {
-                    let ry = list_top + (i as f32) * ROW_HEIGHT_FLOAT;
+                    let ry = file_list_top + (i as f32) * ROW_HEIGHT_FLOAT;
                     self.row_hit_bounds.push((i, ry, ry + ROW_HEIGHT_FLOAT));
                     let rr = RectF {
                         x: 10.0,
@@ -3459,12 +3756,14 @@ impl Renderer {
                     );
                     let full_path_chk = join_row_path(row);
                     let is_multi_sel = state.is_path_selected(&full_path_chk);
-                    let row_selected = if multi_active {
+                    let row_selected = if state.selected_app.is_some() {
+                        false
+                    } else if multi_active {
                         is_multi_sel
                     } else {
                         is_multi_sel || i == state.selected_row
                     };
-                    if multi_active && is_multi_sel {
+                    if (multi_active || app_vis > 0) && row_selected {
                         fill_rr(rr, 10.0, &b_sel);
                     } else if !row_selected && row_hovered {
                         fill_rr(rr, 10.0, &b_hov);
@@ -3473,9 +3772,16 @@ impl Renderer {
                     let row_txt_br = &b_txt;
                     let row_sub_br = &b_sub;
 
-                    // Native system icon (18x18 centered left)
+                    // Native system icon (18x18 centered left); real extracted logo for apps/exes/shortcuts
                     if let Some(ic) = self.dc_icons.as_mut() {
-                        if let Some(sys_bmp) = ic.get_system_icon(rt, &row.name, row.is_dir) {
+                        let row_bmp = if should_fetch_real_file_icon(&row.name, row.is_dir) {
+                            let f_key = format!("file:{}", full_path_chk.to_ascii_lowercase());
+                            ic.get_real_icon(rt, real_icons, &f_key, &full_path_chk)
+                                .or_else(|| ic.get_system_icon(rt, &row.name, row.is_dir))
+                        } else {
+                            ic.get_system_icon(rt, &row.name, row.is_dir)
+                        };
+                        if let Some(sys_bmp) = row_bmp {
                             draw_bmp(
                                 &sys_bmp,
                                 RectF {
@@ -3626,11 +3932,6 @@ impl Renderer {
                             unsafe { rt.CreateSolidColorBrush(&color_f_alpha(&t.accent, 0.85), None) }
                         {
                             fill_rr(RectF { x: 5.0, y: grip_y, w: 2.5, h: grip_h }, 1.25, &b_grip);
-                            fill_rr(
-                                RectF { x: FLOATING_W - 7.5, y: grip_y, w: 2.5, h: grip_h },
-                                1.25,
-                                &b_grip,
-                            );
                         }
                     }
 
@@ -3749,8 +4050,8 @@ impl Renderer {
                 rt.PopAxisAlignedClip();
             }
 
-            // Minimalist proportional vertical scrollbar (visible only when total_matches > 9)
-            if state.total_matches > FLOATING_MAX_ROWS as u64 && list_h > 36.0 {
+            // Minimalist proportional vertical scrollbar (visible only when total_matches > 9 and not in app-only mode)
+            if !state.app_mode && state.total_matches > FLOATING_MAX_ROWS as u64 && list_h > 36.0 {
                 let vis_u64 = FLOATING_MAX_ROWS as u64;
                 let track_r = RectF {
                     x: FLOATING_W - 14.0,
@@ -3827,6 +4128,13 @@ impl Renderer {
                 };
                 let left_text = if let Some(toast) = toast_text {
                     toast.to_string()
+                } else if state.app_mode {
+                    let n = state.app_rows.len();
+                    if n == 1 {
+                        format!("1 {}", strings.float_results_singular)
+                    } else {
+                        format!("{} {}", format_count(n as u64), strings.float_results_plural)
+                    }
                 } else if state.selected_paths.len() > 1 {
                     format!(
                         "{} {}",

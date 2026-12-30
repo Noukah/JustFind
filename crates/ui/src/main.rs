@@ -9,12 +9,18 @@ mod shell_win32;
 mod vsync;
 
 use file_index_core::ipc::{ClientRequest, FilterKind, ServiceEvent, SortColumn, SortOrder};
+use desktop_search_ui::apps::{
+    launch_app, normalize_app_prefix, now_unix_secs, AppCatalogLoader, AppUsageTracker,
+    WM_APPS_LOADED,
+};
 use desktop_search_ui::config::{
     hex_to_hsv, hsv_to_hex, AppConfig, HotkeyConfig, QueryHistory, TableColumn, ThemePreset,
 };
+use desktop_search_ui::crash_guard;
 use desktop_search_ui::export::{spawn_export_job, ExportFormat, ExportSlot, WM_EXPORT_DONE};
 use desktop_search_ui::folder_tree::{
-    FolderLoadResult, FolderTreeLoader, DEFAULT_INLINE_VISIBLE, WM_FOLDER_TREE_READY,
+    can_drill_into, FolderLoadResult, FolderTreeLoader, DEFAULT_INLINE_VISIBLE,
+    WM_FOLDER_TREE_READY,
 };
 use desktop_search_ui::i18n::{resolve_strings, Strings};
 use desktop_search_ui::metadata::{MetadataCache, WM_METADATA_READY};
@@ -36,7 +42,9 @@ use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -52,7 +60,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
@@ -95,6 +103,7 @@ struct UiRuntime {
     dragging_hue_bar: bool,
     last_mouse_dip: (f32, f32),
     drag_pending: Option<(i32, i32, Vec<String>)>,
+    internal_drag: Option<(Vec<String>, Option<dnd::DragPreviewWindow>)>,
     drag_select_anchor: Option<u32>,
     drag_selected_by_idx: BTreeMap<u32, String>,
     drag_autoscroll_dir: i8,
@@ -118,17 +127,20 @@ struct UiRuntime {
     restore_msg: u32,
     config_path: PathBuf,
     history_path: PathBuf,
+    app_usage_path: PathBuf,
     config: AppConfig,
     strings: &'static Strings,
     state: AppState,
     renderer: Renderer,
     pipe: PipeClient,
     quicklook: QuickLookClient,
+    app_loader: AppCatalogLoader,
     folder_loader: FolderTreeLoader,
     tree_req_id: u64,
     export_in_progress: bool,
     export_result: ExportSlot,
     meta: MetadataCache,
+    real_icons: icons::RealIconCache,
     vsync: VsyncPacer,
     _tray: Option<TrayIcon>,
     tray_menu_rx: Receiver<MenuEvent>,
@@ -310,6 +322,9 @@ impl UiRuntime {
         let mut stack = exp.parent_stack.clone();
         stack.push(exp.parent_full_path.clone());
         let next_path = child.full_path.clone();
+        if !can_drill_into(&origin, &stack, &next_path) {
+            return;
+        }
         self.tree_req_id += 1;
         self.folder_loader.request(
             self.tree_req_id,
@@ -553,6 +568,9 @@ impl UiRuntime {
 
     fn invalidate(&mut self) {
         if self.state.mode == WindowMode::FloatingBar {
+            if self.state.sync_floating_height() {
+                self.start_anim_timer();
+            }
             self.height_dip = self.state.anim_height;
             let now = Instant::now();
             let toast_text = self
@@ -568,6 +586,7 @@ impl UiRuntime {
                 &self.config,
                 self.strings,
                 &self.meta,
+                &self.real_icons,
                 toast_text,
                 self.hover,
             );
@@ -603,6 +622,17 @@ impl UiRuntime {
     }
 
     fn dispatch_query(&mut self) {
+        let max_apps = match self.state.mode {
+            WindowMode::FloatingBar => FLOATING_MAX_ROWS,
+            _ => 64,
+        };
+        self.state
+            .refresh_app_matches(&self.config.app_prefix, max_apps);
+        if self.state.app_mode {
+            self.query_in_flight = false;
+            self.pending_scroll_query = false;
+            return;
+        }
         let limit = match self.state.mode {
             WindowMode::FloatingBar => FLOATING_MAX_ROWS as u32,
             _ => 64,
@@ -797,10 +827,39 @@ impl UiRuntime {
         }
     }
 
+    fn perform_full_exit(&mut self) {
+        self.internal_drag = None;
+        self.stop_drag_selection();
+        self.capture_main_window_geometry();
+        let _ = self.config.save_to(&self.config_path);
+        self.stop_anim_timer();
+        self.vsync.shutdown();
+        unsafe {
+            for tid in [
+                CARET_TIMER_ID,
+                META_TIMER_ID,
+                REFRESH_TIMER_ID,
+                TOAST_TIMER_ID,
+                QUICKLOOK_SWITCH_TIMER_ID,
+                FOLDER_COUNT_TIMER_ID,
+                DRAG_AUTOSCROLL_TIMER_ID,
+            ] {
+                let _ = KillTimer(self.hwnd, tid);
+            }
+            let _ = ShowWindow(self.floating_hwnd, SW_HIDE);
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        shell_win32::unregister_global_hotkey(self.hwnd);
+        // Dropping the tray icon immediately removes it from the Windows notification area.
+        self._tray = None;
+        unsafe { PostQuitMessage(0) };
+    }
+
     fn apply_action(&mut self, action: UiAction) {
         match action {
             UiAction::None => {}
             UiAction::HideWindow => unsafe {
+                self.internal_drag = None;
                 self.stop_drag_selection();
                 self.capture_main_window_geometry();
                 self.stop_anim_timer();
@@ -967,10 +1026,46 @@ impl UiRuntime {
     }
 
     fn launch_selected(&mut self) {
-        if let Some(path) = self.state.selected_active_path() {
+        let owner = if self.state.mode == WindowMode::FloatingBar {
+            self.floating_hwnd
+        } else {
+            self.hwnd
+        };
+        if let Some(app) = self.state.active_app().cloned() {
             self.record_history();
-            match shell_win32::open_file(self.hwnd, &path) {
+            let res = launch_app(owner, &app.aumid);
+            if res.is_ok() {
+                self.state
+                    .app_usage
+                    .record_launch(&app.aumid, now_unix_secs());
+                let _ = self.state.app_usage.save_to(&self.app_usage_path);
+                let act = self.state.on_launch_result(true, None);
+                self.apply_action(act);
+            } else if let Err(msg) = res {
+                let act = self.state.on_launch_result(false, Some(msg));
+                self.apply_action(act);
+            }
+            self.invalidate();
+            return;
+        }
+        if let Some(path) = self.state.selected_active_path() {
+            let is_dir = self.state.selected_active_is_dir();
+            self.record_history();
+            // Open directories directly via `explorer.exe` so protected folders (e.g. `Prefetch`)
+            // trigger Windows' native admin permission prompt just like Everything.
+            let res = if is_dir {
+                shell_win32::open_folder_in_explorer(owner, &path)
+            } else {
+                shell_win32::open_file(owner, &path)
+            };
+            match res {
                 Ok(()) => {
+                    let lower = path.to_ascii_lowercase();
+                    if lower.ends_with(".exe") || lower.ends_with(".lnk") || lower.ends_with(".url")
+                    {
+                        self.state.app_usage.record_launch(&path, now_unix_secs());
+                        let _ = self.state.app_usage.save_to(&self.app_usage_path);
+                    }
                     let act = self.state.on_launch_result(true, None);
                     self.apply_action(act);
                 }
@@ -1098,6 +1193,14 @@ impl UiRuntime {
                             .insert_folder_count(drive, entry_idx, index_gen, files, dirs);
                     }
                     ServiceEvent::ExportChunk { .. } => {}
+                    ServiceEvent::HelloReply { version, compatible } => {
+                        if !compatible {
+                            self.state.status_error = Some(format!(
+                                "Versión IPC incompatible (UI v{} / servicio v{version}); reinstala JustFind",
+                                file_index_core::ipc::IPC_PROTOCOL_VERSION
+                            ));
+                        }
+                    }
                     ServiceEvent::Error { message } => {
                         self.state.status_error = Some(message);
                     }
@@ -1146,8 +1249,8 @@ impl UiRuntime {
                         self.apply_action(UiAction::HideWindow);
                     }
                     (0, 5) => {
-                        self.capture_main_window_geometry();
-                        unsafe { PostQuitMessage(0) }
+                        self.perform_full_exit();
+                        return;
                     }
                     (1, 0) => {
                         let act = self.state.on_global_hotkey();
@@ -1436,8 +1539,19 @@ impl UiRuntime {
                     self.invalidate();
                 }
             }
+            HitTarget::AppRow(ai) => {
+                self.state.open_menu = None;
+                self.state.selected_app = Some(ai);
+                self.state.has_user_selection = true;
+                if double || self.state.mode == WindowMode::FloatingBar {
+                    self.launch_selected();
+                } else {
+                    self.invalidate();
+                }
+            }
             HitTarget::ResultRow(idx) => {
                 self.state.open_menu = None;
+                self.state.selected_app = None;
                 if let Some(exp) = self.state.expanded_folder.as_mut() {
                     exp.selected_child = None;
                 }
@@ -1478,22 +1592,12 @@ impl UiRuntime {
                 if double {
                     self.launch_selected();
                 } else {
-                    if was_selected && !ctrl && !shift {
-                        // Drag starting on an already-selected row performs native OLE Drag & Drop
+                    if !ctrl && !shift {
+                        // Dragging the body of any row initiates Drag & Drop; sweep multi-select
+                        // lives exclusively on the lateral margins (`RowSelectMargin`).
                         let drag_paths = self.state.active_selected_paths();
                         if !drag_paths.is_empty() {
                             self.drag_pending = Some((px, py, drag_paths));
-                        }
-                    } else if !ctrl && !shift {
-                        // Drag starting on an unselected row sweeps & multi-selects rows live
-                        self.start_drag_selection(idx);
-                        let cap_hwnd = if self.state.mode == WindowMode::FloatingBar {
-                            self.floating_hwnd
-                        } else {
-                            self.hwnd
-                        };
-                        unsafe {
-                            SetCapture(cap_hwnd);
                         }
                     }
                     self.invalidate();
@@ -1601,6 +1705,20 @@ impl UiRuntime {
                 self.config.start_with_windows = !self.config.start_with_windows;
                 shell_win32::sync_start_with_windows(self.config.start_with_windows);
                 let _ = self.config.save_to(&self.config_path);
+                self.invalidate();
+            }
+            HitTarget::SettingsToggleCloseExits => {
+                self.config.close_exits_app = !self.config.close_exits_app;
+                let _ = self.config.save_to(&self.config_path);
+                self.invalidate();
+            }
+            HitTarget::SettingsAppPrefix => {
+                self.set_capturing_hotkey(None);
+                self.state.editing_app_prefix = !self.state.editing_app_prefix;
+                if !self.state.editing_app_prefix {
+                    self.config.app_prefix = normalize_app_prefix(&self.config.app_prefix);
+                    let _ = self.config.save_to(&self.config_path);
+                }
                 self.invalidate();
             }
             HitTarget::SettingsOpenFloating => {
@@ -1857,6 +1975,11 @@ impl UiRuntime {
             }
             C::MoveSelection(delta) => {
                 if self.state.history_open && !self.state.history.entries.is_empty() {
+                    if delta < 0 && self.state.history_index == 0 {
+                        self.state.close_history();
+                        self.invalidate();
+                        return None;
+                    }
                     let max_i = self.state.history.entries.len() - 1;
                     self.state.history_index =
                         (self.state.history_index as isize + delta).clamp(0, max_i as isize) as usize;
@@ -2185,6 +2308,30 @@ fn hiword_i16(lparam: LPARAM) -> f32 {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wndproc_inner(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(res) => res,
+        Err(_) => {
+            crash_guard::append_crash_log("WNDPROC_PANIC", &format!("msg=0x{msg:X}"));
+            let _ = ReleaseCapture();
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        rt.internal_drag = None;
+                        rt.stop_drag_selection();
+                        rt.state.context_menu_open = false;
+                        rt.state.open_menu = None;
+                        rt.show_toast("Error recuperado (ver crash.log)".to_string(), 3000);
+                    }
+                }
+            });
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
+unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if let Some(res) = shell_win32::handle_context_menu_msg(msg, wparam, lparam) {
         return res;
     }
@@ -2230,6 +2377,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 &rt.config,
                                 rt.strings,
                                 &rt.meta,
+                                &rt.real_icons,
                                 rt.width_dip,
                                 rt.height_dip,
                                 rt.hover,
@@ -2437,6 +2585,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             });
             LRESULT(0)
         }
+        icons::WM_APP_ICON_READY => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        rt.invalidate();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APPS_LOADED => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        while let Ok(catalog) = rt.app_loader.rx.try_recv() {
+                            rt.state.app_catalog = catalog;
+                        }
+                        let max_apps = match rt.state.mode {
+                            WindowMode::FloatingBar => FLOATING_MAX_ROWS,
+                            _ => 64,
+                        };
+                        rt.state
+                            .refresh_app_matches(&rt.config.app_prefix, max_apps);
+                        rt.invalidate();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_PIPE_EVENT => {
             RUNTIME.with(|cell| {
                 if let Some(rt) = cell.borrow_mut().as_mut() {
@@ -2597,12 +2774,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 RUNTIME.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
-                            rt.capture_main_window_geometry();
+                            rt.perform_full_exit();
                         }
                     }
                 });
-                shell_win32::unregister_global_hotkey(hwnd);
-                PostQuitMessage(0);
             }
             LRESULT(0)
         }
@@ -2660,6 +2835,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
                         let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
 
+                        if rt.state.editing_app_prefix {
+                            handled = true;
+                            if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+                                rt.state.editing_app_prefix = false;
+                                rt.config.app_prefix =
+                                    normalize_app_prefix(&rt.config.app_prefix);
+                                let _ = rt.config.save_to(&rt.config_path);
+                                rt.suppress_next_char = true;
+                                rt.invalidate();
+                            } else if vk == VK_BACK.0 {
+                                rt.config.app_prefix.pop();
+                                rt.suppress_next_char = true;
+                                rt.invalidate();
+                            }
+                            return;
+                        }
                         if let Some(slot) = rt.state.capturing_hotkey {
                             handled = true;
                             if vk == VK_ESCAPE.0 {
@@ -2812,6 +3003,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     if rt.state.capturing_hotkey.is_some() {
                                         return;
                                     }
+                                    if rt.state.editing_app_prefix {
+                                        if rt.config.app_prefix.chars().count() < 8 {
+                                            rt.config.app_prefix.push(ch);
+                                            rt.invalidate();
+                                        }
+                                        return;
+                                    }
                                     if rt.state.history_open {
                                         rt.state.close_history();
                                     }
@@ -2827,7 +3025,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let mut drag_to_start: Option<Vec<String>> = None;
+            let mut drag_to_start: Option<(Vec<String>, Option<dnd::DragPreviewWindow>)> = None;
             RUNTIME.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
@@ -2837,6 +3035,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let dip_x = px as f32 / s;
                         let dip_y = py as f32 / s;
                         rt.last_mouse_dip = (dip_x, dip_y);
+                        if rt.internal_drag.is_some() {
+                            let lbtn = (GetKeyState(0x01) as u16 & 0x8000) != 0;
+                            if !lbtn {
+                                rt.internal_drag = None;
+                                rt.suppress_focus_loss = false;
+                                let _ = ReleaseCapture();
+                                rt.invalidate();
+                                return;
+                            }
+                            let mut pt = POINT::default();
+                            if GetCursorPos(&mut pt).is_ok() {
+                                if dnd::is_point_inside_windows(pt, rt.hwnd, rt.floating_hwnd) {
+                                    if let Some((_, Some(prev))) = &rt.internal_drag {
+                                        prev.move_to(pt);
+                                    }
+                                    if let Ok(c) = LoadCursorW(None, IDC_ARROW) {
+                                        SetCursor(c);
+                                    }
+                                } else {
+                                    // Cursor crossed outside JustFind: hand off seamlessly to native OLE DnD,
+                                    // keeping the preview alive so dragging back inside re-shows it.
+                                    if let Some((paths, preview)) = rt.internal_drag.take() {
+                                        let _ = ReleaseCapture();
+                                        if !rt.ole_initialized && OleInitialize(None).is_ok() {
+                                            rt.ole_initialized = true;
+                                        }
+                                        drag_to_start = Some((paths, preview));
+                                    }
+                                }
+                            }
+                            return;
+                        }
                         if let Some((sx, sy, _)) = &rt.drag_pending {
                             let lbtn = (GetKeyState(0x01) as u16 & 0x8000) != 0;
                             if !lbtn {
@@ -2847,12 +3077,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 if (px - *sx).abs() >= cx_drag || (py - *sy).abs() >= cy_drag {
                                     if let Some((_, _, paths)) = rt.drag_pending.take() {
                                         rt.deferred_collapse_row = None;
-                                        let _ = ReleaseCapture();
                                         rt.suppress_focus_loss = true;
-                                        if !rt.ole_initialized && OleInitialize(None).is_ok() {
-                                            rt.ole_initialized = true;
+                                        let mut pt = POINT::default();
+                                        let inside = GetCursorPos(&mut pt).is_ok()
+                                            && dnd::is_point_inside_windows(
+                                                pt,
+                                                rt.hwnd,
+                                                rt.floating_hwnd,
+                                            );
+                                        if inside {
+                                            let preview = dnd::DragPreviewWindow::create(&paths, pt);
+                                            rt.internal_drag = Some((paths, preview));
+                                            let cap_hwnd =
+                                                if rt.state.mode == WindowMode::FloatingBar {
+                                                    rt.floating_hwnd
+                                                } else {
+                                                    rt.hwnd
+                                                };
+                                            SetCapture(cap_hwnd);
+                                            if let Ok(c) = LoadCursorW(None, IDC_ARROW) {
+                                                SetCursor(c);
+                                            }
+                                        } else {
+                                            let _ = ReleaseCapture();
+                                            if !rt.ole_initialized && OleInitialize(None).is_ok() {
+                                                rt.ole_initialized = true;
+                                            }
+                                            let preview = dnd::DragPreviewWindow::create(&paths, pt);
+                                            drag_to_start = Some((paths, preview));
                                         }
-                                        drag_to_start = Some(paths);
                                     }
                                     return;
                                 }
@@ -2912,8 +3165,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
             });
-            if let Some(paths) = drag_to_start {
-                let _ = dnd::start_file_drag(&paths);
+            if let Some((paths, preview)) = drag_to_start {
+                let (mh, fh) = RUNTIME.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|rt| (rt.hwnd, rt.floating_hwnd)))
+                        .unwrap_or((HWND::default(), HWND::default()))
+                });
+                let _ = dnd::start_file_drag(&paths, mh, fh, preview);
                 RUNTIME.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
@@ -2930,6 +3189,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
                         rt.drag_pending = None;
+                        if rt.internal_drag.take().is_some() {
+                            rt.suppress_focus_loss = false;
+                            let _ = ReleaseCapture();
+                            rt.invalidate();
+                        }
                         rt.stop_drag_selection();
                         if let Some((idx, path)) = rt.deferred_collapse_row.take() {
                             rt.state.select_single_path(path, Some(idx));
@@ -3173,12 +3437,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_CLOSE => {
-            // Intercept close -> hide to system tray
             RUNTIME.with(|cell| {
-                if let Some(rt) = cell.borrow_mut().as_mut() {
-                    rt.state.mode = WindowMode::Hidden;
-                    rt.state.preview_session_active = false;
-                    rt.apply_action(UiAction::HideWindow);
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        if rt.config.close_exits_app {
+                            rt.perform_full_exit();
+                        } else {
+                            rt.state.mode = WindowMode::Hidden;
+                            rt.state.preview_session_active = false;
+                            rt.apply_action(UiAction::HideWindow);
+                        }
+                    }
                 }
             });
             LRESULT(0)
@@ -3201,6 +3470,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 fn main() -> windows::core::Result<()> {
+    crash_guard::install_panic_hook();
+    crash_guard::install_seh_filter();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -3215,6 +3486,7 @@ fn main() -> windows::core::Result<()> {
         let start_minimized = std::env::args().any(|a| a == "--minimized");
         let config_path = AppConfig::default_path();
         let history_path = QueryHistory::default_path();
+        let app_usage_path = AppUsageTracker::default_path();
         let config = AppConfig::load_from(&config_path);
         let strings = resolve_strings(config.language);
 
@@ -3311,8 +3583,10 @@ fn main() -> windows::core::Result<()> {
 
         let pipe = PipeClient::start(hwnd_raw);
         let quicklook = QuickLookClient::new(hwnd_raw);
+        let app_loader = AppCatalogLoader::start(hwnd_raw);
         let folder_loader = FolderTreeLoader::new(hwnd_raw);
         let meta = MetadataCache::new(hwnd_raw);
+        let real_icons = icons::RealIconCache::new(hwnd_raw);
         let initial_mode = if start_minimized {
             WindowMode::Hidden
         } else {
@@ -3320,6 +3594,7 @@ fn main() -> windows::core::Result<()> {
         };
         let mut state = AppState::new(initial_mode);
         state.history = QueryHistory::load_from(&history_path);
+        state.app_usage = AppUsageTracker::load_from(&app_usage_path);
         state.floating_entrance_style = if config.floating_center_expand {
             FloatingEntranceStyle::CenterExpand
         } else {
@@ -3346,6 +3621,7 @@ fn main() -> windows::core::Result<()> {
             dragging_hue_bar: false,
             last_mouse_dip: (0.0, 0.0),
             drag_pending: None,
+            internal_drag: None,
             drag_select_anchor: None,
             drag_selected_by_idx: BTreeMap::new(),
             drag_autoscroll_dir: 0,
@@ -3369,17 +3645,20 @@ fn main() -> windows::core::Result<()> {
             restore_msg,
             config_path,
             history_path,
+            app_usage_path,
             config,
             strings,
             state,
             renderer,
             pipe,
             quicklook,
+            app_loader,
             folder_loader,
             tree_req_id: 0,
             export_in_progress: false,
             export_result: Arc::new(Mutex::new(None)),
             meta,
+            real_icons,
             vsync: VsyncPacer::new(),
             _tray: tray,
             tray_menu_rx,

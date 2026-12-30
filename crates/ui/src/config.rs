@@ -347,6 +347,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_app_prefix() -> String {
+    ">".to_string()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -362,8 +366,12 @@ pub struct AppConfig {
     pub preview_hotkey: HotkeyConfig,
     #[serde(default = "default_true")]
     pub preview_follow_selection: bool,
+    #[serde(default = "default_app_prefix")]
+    pub app_prefix: String,
     pub language: LanguagePref,
     pub start_with_windows: bool,
+    #[serde(default)]
+    pub close_exits_app: bool,
     pub omit_noisy_paths: bool,
     pub omission_patterns: Vec<String>,
     pub show_col_size: bool,
@@ -389,8 +397,10 @@ impl Default for AppConfig {
             open_main_hotkey: HotkeyConfig::default_open_main(),
             preview_hotkey: HotkeyConfig::default_preview(),
             preview_follow_selection: true,
+            app_prefix: default_app_prefix(),
             language: LanguagePref::Auto,
             start_with_windows: true,
+            close_exits_app: false,
             omit_noisy_paths: false,
             omission_patterns: vec![
                 r"\AppData\Local\Temp".into(),
@@ -422,10 +432,19 @@ impl AppConfig {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        match fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_default(),
-            Err(_) => Self::default(),
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(cfg) = toml::from_str::<Self>(&text) {
+                return cfg;
+            }
         }
+        // Automatic fallback to last known valid `.toml.bak` backup if main config is missing/corrupt.
+        let bak = path.with_extension("toml.bak");
+        if let Ok(text) = fs::read_to_string(&bak) {
+            if let Ok(cfg) = toml::from_str::<Self>(&text) {
+                return cfg;
+            }
+        }
+        Self::default()
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
@@ -435,8 +454,15 @@ impl AppConfig {
         let content =
             toml::to_string_pretty(self).map_err(|e| std::io::Error::other(e.to_string()))?;
         let tmp = path.with_extension("toml.tmp");
+        let bak = path.with_extension("toml.bak");
         fs::write(&tmp, content)?;
         if path.exists() {
+            // Preserve the last valid config as `.toml.bak` before replacing the primary file.
+            if let Ok(prev) = fs::read_to_string(path) {
+                if toml::from_str::<Self>(&prev).is_ok() {
+                    let _ = fs::copy(path, &bak);
+                }
+            }
             let _ = fs::remove_file(path);
         }
         fs::rename(&tmp, path)?;
