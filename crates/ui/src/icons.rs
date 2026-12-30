@@ -41,6 +41,46 @@ const ARROW_DOWN_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/arrow_dow
 const ARROW_UP_2X_DARK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/arrow_up_2x_dark.bgra"));
 const ARROW_DOWN_2X_DARK: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/arrow_down_2x_dark.bgra"));
+const ARROW_RIGHT_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/arrow_right_2x.bgra"));
+const ARROW_RIGHT_2X_DARK: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/arrow_right_2x_dark.bgra"));
+const PALETTE_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/palette_2x.bgra"));
+const PALETTE_2X_DARK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/palette_2x_dark.bgra"));
+const GLOBE_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/globe_2x.bgra"));
+const GLOBE_2X_DARK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/globe_2x_dark.bgra"));
+const SHORTCUTS_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shortcuts_2x.bgra"));
+const SHORTCUTS_2X_DARK: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shortcuts_2x_dark.bgra"));
+const PLUS_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/plus_2x.bgra"));
+const PLUS_2X_DARK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/plus_2x_dark.bgra"));
+const MOON_OUTLINE_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moon_outline_2x.bgra"));
+const MOON_OUTLINE_2X_DARK: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/moon_outline_2x_dark.bgra"));
+const MOON_FILL_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moon_fill_2x.bgra"));
+const MOON_FILL_2X_DARK: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/moon_fill_2x_dark.bgra"));
+const SUN_OUTLINE_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sun_outline_2x.bgra"));
+const SUN_OUTLINE_2X_DARK: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sun_outline_2x_dark.bgra"));
+const SUN_FILL_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sun_fill_2x.bgra"));
+const SUN_FILL_2X_DARK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sun_fill_2x_dark.bgra"));
+const DESKTOP_OUTLINE_2X: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/desktop_outline_2x.bgra"));
+const DESKTOP_OUTLINE_2X_DARK: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/desktop_outline_2x_dark.bgra"));
+const DESKTOP_FILL_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/desktop_fill_2x.bgra"));
+const DESKTOP_FILL_2X_DARK: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/desktop_fill_2x_dark.bgra"));
+const BOOKMARK_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bookmark_2x.bgra"));
+const BOOKMARK_2X_DARK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bookmark_2x_dark.bgra"));
+const TRASH_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trash_2x.bgra"));
+const TRASH_2X_DARK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trash_2x_dark.bgra"));
+const CHECKMARK_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/checkmark_2x.bgra"));
+const CHECKMARK_2X_DARK: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/checkmark_2x_dark.bgra"));
+const RETURN_BACK_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/return_back_2x.bgra"));
+const RETURN_BACK_2X_DARK: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/return_back_2x_dark.bgra"));
 const TRAY_32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tray_32.rgba"));
 
 const MAX_CACHED_SYS_ICONS: usize = 256;
@@ -169,6 +209,36 @@ pub struct IconSet {
     arrow_down_light: ID2D1Bitmap,
     arrow_up_dark: ID2D1Bitmap,
     arrow_down_dark: ID2D1Bitmap,
+    arrow_right_light: ID2D1Bitmap,
+    arrow_right_dark: ID2D1Bitmap,
+    palette_light: ID2D1Bitmap,
+    palette_dark: ID2D1Bitmap,
+    globe_light: ID2D1Bitmap,
+    globe_dark: ID2D1Bitmap,
+    shortcuts_light: ID2D1Bitmap,
+    shortcuts_dark: ID2D1Bitmap,
+    plus_light: ID2D1Bitmap,
+    plus_dark: ID2D1Bitmap,
+    moon_outline_light: ID2D1Bitmap,
+    moon_outline_dark: ID2D1Bitmap,
+    moon_fill_light: ID2D1Bitmap,
+    moon_fill_dark: ID2D1Bitmap,
+    sun_outline_light: ID2D1Bitmap,
+    sun_outline_dark: ID2D1Bitmap,
+    sun_fill_light: ID2D1Bitmap,
+    sun_fill_dark: ID2D1Bitmap,
+    desktop_outline_light: ID2D1Bitmap,
+    desktop_outline_dark: ID2D1Bitmap,
+    desktop_fill_light: ID2D1Bitmap,
+    desktop_fill_dark: ID2D1Bitmap,
+    bookmark_light: ID2D1Bitmap,
+    bookmark_dark: ID2D1Bitmap,
+    trash_light: ID2D1Bitmap,
+    trash_dark: ID2D1Bitmap,
+    checkmark_light: ID2D1Bitmap,
+    checkmark_dark: ID2D1Bitmap,
+    return_back_light: ID2D1Bitmap,
+    return_back_dark: ID2D1Bitmap,
     sys_cache: HashMap<String, Option<ID2D1Bitmap>>,
     real_cache: HashMap<String, ID2D1Bitmap>,
     real_order: VecDeque<String>,
@@ -211,6 +281,36 @@ impl IconSet {
             arrow_down_light: upload_bitmap(target, ARROW_DOWN_2X, 60, 60)?,
             arrow_up_dark: upload_bitmap(target, ARROW_UP_2X_DARK, 60, 60)?,
             arrow_down_dark: upload_bitmap(target, ARROW_DOWN_2X_DARK, 60, 60)?,
+            arrow_right_light: upload_bitmap(target, ARROW_RIGHT_2X, 60, 60)?,
+            arrow_right_dark: upload_bitmap(target, ARROW_RIGHT_2X_DARK, 60, 60)?,
+            palette_light: upload_bitmap(target, PALETTE_2X, 60, 60)?,
+            palette_dark: upload_bitmap(target, PALETTE_2X_DARK, 60, 60)?,
+            globe_light: upload_bitmap(target, GLOBE_2X, 60, 60)?,
+            globe_dark: upload_bitmap(target, GLOBE_2X_DARK, 60, 60)?,
+            shortcuts_light: upload_bitmap(target, SHORTCUTS_2X, 60, 60)?,
+            shortcuts_dark: upload_bitmap(target, SHORTCUTS_2X_DARK, 60, 60)?,
+            plus_light: upload_bitmap(target, PLUS_2X, 60, 60)?,
+            plus_dark: upload_bitmap(target, PLUS_2X_DARK, 60, 60)?,
+            moon_outline_light: upload_bitmap(target, MOON_OUTLINE_2X, 60, 60)?,
+            moon_outline_dark: upload_bitmap(target, MOON_OUTLINE_2X_DARK, 60, 60)?,
+            moon_fill_light: upload_bitmap(target, MOON_FILL_2X, 60, 60)?,
+            moon_fill_dark: upload_bitmap(target, MOON_FILL_2X_DARK, 60, 60)?,
+            sun_outline_light: upload_bitmap(target, SUN_OUTLINE_2X, 60, 60)?,
+            sun_outline_dark: upload_bitmap(target, SUN_OUTLINE_2X_DARK, 60, 60)?,
+            sun_fill_light: upload_bitmap(target, SUN_FILL_2X, 60, 60)?,
+            sun_fill_dark: upload_bitmap(target, SUN_FILL_2X_DARK, 60, 60)?,
+            desktop_outline_light: upload_bitmap(target, DESKTOP_OUTLINE_2X, 60, 60)?,
+            desktop_outline_dark: upload_bitmap(target, DESKTOP_OUTLINE_2X_DARK, 60, 60)?,
+            desktop_fill_light: upload_bitmap(target, DESKTOP_FILL_2X, 60, 60)?,
+            desktop_fill_dark: upload_bitmap(target, DESKTOP_FILL_2X_DARK, 60, 60)?,
+            bookmark_light: upload_bitmap(target, BOOKMARK_2X, 60, 60)?,
+            bookmark_dark: upload_bitmap(target, BOOKMARK_2X_DARK, 60, 60)?,
+            trash_light: upload_bitmap(target, TRASH_2X, 60, 60)?,
+            trash_dark: upload_bitmap(target, TRASH_2X_DARK, 60, 60)?,
+            checkmark_light: upload_bitmap(target, CHECKMARK_2X, 60, 60)?,
+            checkmark_dark: upload_bitmap(target, CHECKMARK_2X_DARK, 60, 60)?,
+            return_back_light: upload_bitmap(target, RETURN_BACK_2X, 60, 60)?,
+            return_back_dark: upload_bitmap(target, RETURN_BACK_2X_DARK, 60, 60)?,
             sys_cache: HashMap::with_capacity(64),
             real_cache: HashMap::with_capacity(MAX_REAL_ICONS),
             real_order: VecDeque::with_capacity(MAX_REAL_ICONS),
@@ -236,6 +336,73 @@ impl IconSet {
             (SortOrder::Desc, true) => &self.arrow_down_light,
             (SortOrder::Desc, false) => &self.arrow_down_dark,
         }
+    }
+
+    pub fn arrow_down(&self, dark_theme: bool) -> &ID2D1Bitmap {
+        if dark_theme { &self.arrow_down_light } else { &self.arrow_down_dark }
+    }
+
+    pub fn arrow_right(&self, dark_theme: bool) -> &ID2D1Bitmap {
+        if dark_theme { &self.arrow_right_light } else { &self.arrow_right_dark }
+    }
+
+    pub fn palette(&self, dark_theme: bool) -> &ID2D1Bitmap {
+        if dark_theme { &self.palette_light } else { &self.palette_dark }
+    }
+
+    pub fn globe(&self, dark_theme: bool) -> &ID2D1Bitmap {
+        if dark_theme { &self.globe_light } else { &self.globe_dark }
+    }
+
+    pub fn shortcuts(&self, dark_theme: bool) -> &ID2D1Bitmap {
+        if dark_theme { &self.shortcuts_light } else { &self.shortcuts_dark }
+    }
+
+    pub fn plus(&self, dark_theme: bool) -> &ID2D1Bitmap {
+        if dark_theme { &self.plus_light } else { &self.plus_dark }
+    }
+
+    pub fn moon(&self, filled: bool, dark_theme: bool) -> &ID2D1Bitmap {
+        match (filled, dark_theme) {
+            (true, true) => &self.moon_fill_light,
+            (true, false) => &self.moon_fill_dark,
+            (false, true) => &self.moon_outline_light,
+            (false, false) => &self.moon_outline_dark,
+        }
+    }
+
+    pub fn sun(&self, filled: bool, dark_theme: bool) -> &ID2D1Bitmap {
+        match (filled, dark_theme) {
+            (true, true) => &self.sun_fill_light,
+            (true, false) => &self.sun_fill_dark,
+            (false, true) => &self.sun_outline_light,
+            (false, false) => &self.sun_outline_dark,
+        }
+    }
+
+    pub fn desktop(&self, filled: bool, dark_theme: bool) -> &ID2D1Bitmap {
+        match (filled, dark_theme) {
+            (true, true) => &self.desktop_fill_light,
+            (true, false) => &self.desktop_fill_dark,
+            (false, true) => &self.desktop_outline_light,
+            (false, false) => &self.desktop_outline_dark,
+        }
+    }
+
+    pub fn bookmark(&self, dark_theme: bool) -> &ID2D1Bitmap {
+        if dark_theme { &self.bookmark_light } else { &self.bookmark_dark }
+    }
+
+    pub fn trash(&self, dark_theme: bool) -> &ID2D1Bitmap {
+        if dark_theme { &self.trash_light } else { &self.trash_dark }
+    }
+
+    pub fn checkmark(&self, dark_theme: bool) -> &ID2D1Bitmap {
+        if dark_theme { &self.checkmark_light } else { &self.checkmark_dark }
+    }
+
+    pub fn return_back(&self, dark_theme: bool) -> &ID2D1Bitmap {
+        if dark_theme { &self.return_back_light } else { &self.return_back_dark }
     }
 
     /// Returns the native OS shell icon for a file/folder, cached by extension

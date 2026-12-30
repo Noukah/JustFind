@@ -7,5 +7,7 @@ pub mod format_helpers;
 pub mod i18n;
 pub mod metadata;
 pub mod quicklook;
+pub mod settings_cascade;
 pub mod shortcuts;
 pub mod state;
+pub mod themes;

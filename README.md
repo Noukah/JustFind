@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Búsqueda instantánea NTFS en Rust.</strong><br />
-  Buscador local de archivos en milisegundos con interfaz híbrida nativa para Windows 10 y 11.
+  Buscador local de archivos y lanzador de aplicaciones en milisegundos con interfaz híbrida nativa para Windows 10 y 11.
 </p>
 
 <p align="center">
@@ -63,11 +63,12 @@ JustFind indexa directamente la tabla maestra de archivos (`$MFT`) de NTFS y esc
 | **Filtros y sintaxis rápida** | Busca por disco o ruta (`C:`, `docs/contrato`, `*.png`), filtra por categorías (`Imágenes`, `Documentos`, `Audio y video`, `Comprimidos`, `Código`, `Ejecutables`, carpetas) o usa operadores (`ext:`, `folder:`, `file:`, `\|`, `!`). |
 | **Columnas fijas y orden universal** | Reordena `Nombre`, `Ubicación`, `Tipo`, `Tamaño` y `Fecha` sin deformar anchos al redimensionar, ordena ascendente/descendente en **todas** las columnas con flechas SVG y usa scroll horizontal debajo de la *info bar* cuando exceden el ancho visible. |
 | **Info bar en cápsula** | Cápsula ajustada al contenido sin bordes sobrantes, con etiquetas configurables (`Tipo`, `Tamaño`, `Ubicación`, `Modificado`, `Creado`, `Atributos`, `Disco`) y clic para copiar o abrir en el Explorador. |
-| **Selector HSV estilo estudio** | Personaliza `Background`, `Foreground` y `Accent` en vivo con selector HSV o elige entre 7 temas predefinidos claros y oscuros. |
+| **Lanzador híbrido de apps e iconos reales** | Busca y abre apps de Windows, juegos y Microsoft Store (`FOLDERID_AppsFolder`) en modo híbrido o solo apps con prefijo configurable (`>`), ordenadas por *frecency* y con logotipos reales extraídos en segundo plano (`SIIGBF_ICONONLY`) para apps y `.exe`/`.lnk`/`.msi`. |
+| **Ajustes en cascada y temas reales** | Menús flotantes nativos con animación de resorte, *fade* y triángulo seguro, modo `Dark / Light / Sistema` con transición *Expanding Label*, 22 temas oficiales (Catppuccin, Dracula, Nord, Tokyo Night, Vesper, Solarized, GitHub Light, etc.) filtrados por polaridad, importación local desde Windows Terminal / VS Code / JSON y selector HSV + `#HEX` con guardado de presets propios. |
 | **Consumo estricto de memoria** | Usa un índice `mmap` en disco y carga metadatos solo para el lote visible en pantalla (~10 KB en UI), liberando memoria al ocultarse a la bandeja. |
 | **Vista previa con QuickLook / PowerToys Peek** | Previsualiza al instante con `Ctrl + Space` (personalizable) mediante Named Pipe de **QuickLook** (con seguimiento opcional) o **PowerToys Peek** (`PowerToys.Peek.UI.exe`, compatible con selección múltiple), sin incrustar visores en memoria. |
 | **Árbol de carpetas y conteo exacto** | Muestra archivos y subcarpetas directos al seleccionar una carpeta (`Info bar` y pie flotante) y despliega subcarpetas multinivel bajo demanda en `MainWindow` (`→` / `←` o chevron, con scroll propio y autocentrado). |
-| **Productividad nativa** | Selección múltiple (`Ctrl+Clic`, `Shift+Clic`, `Shift+↑/↓`, `Ctrl+Shift+A`, márgenes laterales de arrastre y auto-scroll continuo en bordes hasta 500 elementos), *Drag & Drop* (`CF_HDROP`), historial de 25 búsquedas (`Alt + ↓` o `↓` flotante), resaltado en `Ubicación` y exportación directa a CSV/TXT. |
+| **Productividad y seguridad nativa** | Selección múltiple (márgenes laterales y auto-scroll en bordes hasta 500 elementos), *Drag & Drop* con vista previa apilada nativa (`CF_HDROP`), historial de 25 búsquedas, exportación CSV/TXT, respaldo automático `config.toml.bak`, recuperación ante fallos (`crash.log`) y apertura segura de carpetas protegidas (`Prefetch`). |
 
 ---
 
@@ -114,9 +115,9 @@ La cápsula flotante ajusta su altura dinámicamente entre **1 y 9 resultados**,
   <img src="docs/assets/floating-expanded.jpg" alt="JustFind — Barra flotante desplegada con badges, tamaños, fechas relativas y acciones" width="420" />
 </p>
 
-### Temas personalizados (`Background`, `Foreground`, `Accent`) y retícula flexible
+### Menús en cascada, temas reales y selector HSV (`Background`, `Foreground`, `Accent`)
 
-Personaliza cada token de color con el selector HSV integrado o cambia de tema en un clic desde `...`, manteniendo sincronizados el marco nativo de Windows, la barra flotante y la `Info bar` inferior.
+Abre `⋮` para navegar por **Temas**, **Idioma**, **Atajos** y **Más** con menús flotantes nativos y triángulo seguro. Elige entre 22 temas oficiales (o importa automáticamente tus esquemas de Windows Terminal / VS Code / `%AppData%\NtfsFileSearch\themes\`), edita colores con el selector HSV o `#HEX` y guarda tus propios presets manteniendo sincronizados el marco de Windows y la barra flotante.
 
 <p align="center">
   <img src="docs/assets/main-forest.jpg" alt="JustFind — Ventana principal con tema Forest, resaltado contrastado y columnas personalizadas" width="520" />

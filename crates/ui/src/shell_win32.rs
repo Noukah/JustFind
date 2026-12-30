@@ -18,8 +18,8 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_SET_VALUE, REG_SZ,
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -455,6 +455,36 @@ pub fn set_window_chrome(hwnd: HWND, native_titlebar: bool, dark_titlebar: bool)
 pub fn trim_working_set() {
     unsafe {
         let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+pub fn is_system_dark_mode() -> bool {
+    unsafe {
+        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let val_name = to_wide("AppsUseLightTheme");
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), 0, KEY_READ, &mut hkey)
+            .is_err()
+        {
+            return true;
+        }
+        let mut data: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let mut kind = REG_VALUE_TYPE::default();
+        let res = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut kind),
+            Some(&mut data as *mut u32 as *mut u8),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(hkey);
+        if res.is_ok() && kind == REG_DWORD {
+            data == 0
+        } else {
+            true
+        }
     }
 }
 

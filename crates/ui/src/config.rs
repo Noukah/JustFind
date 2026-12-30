@@ -4,6 +4,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomTheme {
+    pub name: String,
+    pub bg: String,
+    pub fg: String,
+    pub accent: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemePreset {
     /// Industry-standard neutral dark (`#18181B` / `#F4F4F5` / `#3B82F6`).
     #[default]
@@ -354,11 +370,19 @@ fn default_app_prefix() -> String {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
     pub theme_preset: ThemePreset,
     pub theme_tokens: ThemeTokens,
     pub custom_bg: String,
     pub custom_fg: String,
     pub custom_accent: String,
+    #[serde(default)]
+    pub custom_themes: Vec<CustomTheme>,
+    #[serde(default)]
+    pub active_custom_theme: Option<String>,
+    #[serde(default)]
+    pub active_catalog_theme: Option<String>,
     pub hotkey: HotkeyConfig,
     #[serde(default = "HotkeyConfig::default_open_main")]
     pub open_main_hotkey: HotkeyConfig,
@@ -388,11 +412,15 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            theme_mode: ThemeMode::Dark,
             theme_preset: ThemePreset::DarkUnified,
             theme_tokens: ThemeTokens::dark_unified(),
             custom_bg: "#18181B".into(),
             custom_fg: "#F4F4F5".into(),
             custom_accent: "#3B82F6".into(),
+            custom_themes: Vec::new(),
+            active_custom_theme: None,
+            active_catalog_theme: None,
             hotkey: HotkeyConfig::default(),
             open_main_hotkey: HotkeyConfig::default_open_main(),
             preview_hotkey: HotkeyConfig::default_preview(),
@@ -471,6 +499,8 @@ impl AppConfig {
 
     pub fn apply_preset(&mut self, preset: ThemePreset) {
         self.theme_preset = preset;
+        self.active_custom_theme = None;
+        self.active_catalog_theme = None;
         if preset == ThemePreset::Custom {
             self.theme_tokens =
                 derive_theme_tokens(&self.custom_bg, &self.custom_fg, &self.custom_accent);
@@ -480,7 +510,185 @@ impl AppConfig {
             self.custom_fg = fg.to_string();
             self.custom_accent = acc.to_string();
             self.theme_tokens = derive_theme_tokens(bg, fg, acc);
+            if self.theme_mode != ThemeMode::System {
+                self.theme_mode = if self.is_dark() {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                };
+            }
         }
+    }
+
+    pub fn apply_theme_mode(&mut self, mode: ThemeMode, system_is_dark: bool) {
+        self.theme_mode = mode;
+        let want_dark = match mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => system_is_dark,
+        };
+        if self.is_dark() != want_dark {
+            let preset = if want_dark {
+                ThemePreset::DarkUnified
+            } else {
+                ThemePreset::LightUnified
+            };
+            self.active_custom_theme = None;
+            self.active_catalog_theme = None;
+            self.theme_preset = preset;
+            let (bg, fg, acc) = preset.palette_rgb();
+            self.custom_bg = bg.to_string();
+            self.custom_fg = fg.to_string();
+            self.custom_accent = acc.to_string();
+            self.theme_tokens = derive_theme_tokens(bg, fg, acc);
+        }
+    }
+
+    pub fn sync_system_theme(&mut self, system_is_dark: bool) -> bool {
+        if self.theme_mode != ThemeMode::System || self.is_dark() == system_is_dark {
+            return false;
+        }
+        self.apply_theme_mode(ThemeMode::System, system_is_dark);
+        true
+    }
+
+    pub fn save_custom_theme(&mut self, raw_name: &str) -> bool {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let clean: String = name.chars().take(32).collect();
+        let entry = CustomTheme {
+            name: clean.clone(),
+            bg: self.custom_bg.clone(),
+            fg: self.custom_fg.clone(),
+            accent: self.custom_accent.clone(),
+        };
+        if let Some(existing) = self
+            .custom_themes
+            .iter_mut()
+            .find(|t| t.name.eq_ignore_ascii_case(&clean))
+        {
+            *existing = entry;
+        } else {
+            if self.custom_themes.len() >= 24 {
+                self.custom_themes.remove(0);
+            }
+            self.custom_themes.push(entry);
+        }
+        self.theme_preset = ThemePreset::Custom;
+        self.active_custom_theme = Some(clean);
+        self.active_catalog_theme = None;
+        true
+    }
+
+    pub fn delete_custom_theme(&mut self, name: &str) -> bool {
+        let before = self.custom_themes.len();
+        self.custom_themes
+            .retain(|t| !t.name.eq_ignore_ascii_case(name));
+        if self
+            .active_custom_theme
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(name))
+        {
+            self.active_custom_theme = None;
+        }
+        self.custom_themes.len() != before
+    }
+
+    pub fn apply_custom_theme(&mut self, name: &str) -> bool {
+        let Some(found) = self
+            .custom_themes
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
+            .cloned()
+        else {
+            return false;
+        };
+        self.custom_bg = found.bg;
+        self.custom_fg = found.fg;
+        self.custom_accent = found.accent;
+        self.theme_preset = ThemePreset::Custom;
+        self.active_custom_theme = Some(found.name);
+        self.active_catalog_theme = None;
+        self.theme_tokens =
+            derive_theme_tokens(&self.custom_bg, &self.custom_fg, &self.custom_accent);
+        if self.theme_mode != ThemeMode::System {
+            self.theme_mode = if self.is_dark() {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+        }
+        true
+    }
+
+    pub fn apply_catalog_palette(&mut self, name: &str, bg: &str, fg: &str, acc: &str) {
+        self.custom_bg = bg.to_string();
+        self.custom_fg = fg.to_string();
+        self.custom_accent = acc.to_string();
+        self.theme_preset = ThemePreset::Custom;
+        self.active_custom_theme = None;
+        self.active_catalog_theme = Some(name.to_string());
+        self.theme_tokens = derive_theme_tokens(bg, fg, acc);
+        if self.theme_mode != ThemeMode::System {
+            self.theme_mode = if self.is_dark() {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+        }
+    }
+
+    pub fn active_preset_label(&self, is_es: bool) -> String {
+        if let Some(name) = &self.active_custom_theme {
+            return name.clone();
+        }
+        if let Some(name) = &self.active_catalog_theme {
+            if !is_es && name == "Oscuro predeterminado" {
+                return "Default Dark".to_string();
+            }
+            if !is_es && name == "Claro predeterminado" {
+                return "Default Light".to_string();
+            }
+            return name.clone();
+        }
+        if self.theme_preset == ThemePreset::DarkUnified {
+            return if is_es {
+                "Oscuro predeterminado".to_string()
+            } else {
+                "Default Dark".to_string()
+            };
+        }
+        if self.theme_preset == ThemePreset::LightUnified {
+            return if is_es {
+                "Claro predeterminado".to_string()
+            } else {
+                "Default Light".to_string()
+            };
+        }
+        if is_es {
+            self.theme_preset.label_es().to_string()
+        } else {
+            self.theme_preset.label_en().to_string()
+        }
+    }
+
+    /// Elevated neutral surface derived from Background + Foreground (~12% mix),
+    /// matching Figma's `#434343` resting control pills across dark & light themes.
+    pub fn surface_elevated(&self) -> String {
+        let (br, bg, bb, _) = parse_hex_rgba(&self.theme_tokens.bg_window);
+        let (fr, fg, fb, _) = parse_hex_rgba(&self.theme_tokens.text_primary);
+        let t = if self.is_dark() { 0.14 } else { 0.085 };
+        format_rgb_hex(br + (fr - br) * t, bg + (fg - bg) * t, bb + (fb - bb) * t)
+    }
+
+    /// Slightly brighter elevated neutral surface for popup dropdown cards (e.g. `Presets` list).
+    pub fn surface_popup(&self) -> String {
+        let (br, bg, bb, _) = parse_hex_rgba(&self.theme_tokens.bg_window);
+        let (fr, fg, fb, _) = parse_hex_rgba(&self.theme_tokens.text_primary);
+        let t = if self.is_dark() { 0.04 } else { 0.02 };
+        format_rgb_hex(br + (fr - br) * t, bg + (fg - bg) * t, bb + (fb - bb) * t)
     }
 
     pub fn set_custom_color(&mut self, target: ColorTokenTarget, hex: String) {
@@ -490,6 +698,8 @@ impl AppConfig {
             ColorTokenTarget::Accent => self.custom_accent = hex,
         }
         self.theme_preset = ThemePreset::Custom;
+        self.active_custom_theme = None;
+        self.active_catalog_theme = None;
         self.theme_tokens =
             derive_theme_tokens(&self.custom_bg, &self.custom_fg, &self.custom_accent);
     }

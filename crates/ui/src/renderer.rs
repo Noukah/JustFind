@@ -295,6 +295,7 @@ pub struct Renderer {
     pub active_color_target: ColorTokenTarget,
     pub sv_rect: RectF,
     pub hue_rect: RectF,
+    pub last_more_rect: RectF,
 }
 
 fn format_count(n: u64) -> String {
@@ -411,6 +412,7 @@ impl Renderer {
                 active_color_target: ColorTokenTarget::Accent,
                 sv_rect: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
                 hue_rect: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+                last_more_rect: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
             })
         }
     }
@@ -811,6 +813,7 @@ impl Renderer {
         }
 
         let r_more = RectF { x: w - pad - 32.0, y: pad - 1.0, w: 30.0, h: 30.0 };
+        self.last_more_rect = r_more;
         if hover == HitTarget::BtnMore || state.settings_open {
             self.fill_rounded(r_more, 8.0, &b_hov);
         }
@@ -2366,27 +2369,12 @@ impl Renderer {
             }
         }
 
-        // 8. Settings popover anchored below `...` (top nav bar stays clickable in 1 click)
+        // 8. Native cascading settings popups manage their own rendering; keep backdrop clickable to dismiss.
         if state.settings_open {
             self.hit_boxes
                 .push((RectF { x: 0.0, y: 0.0, w, h }, HitTarget::OverlayBackdrop));
             self.hit_boxes.extend_from_slice(&top_bar_hits);
-            let alpha = state.anim_overlay_alpha.max(0.25);
-            let slide = (1.0 - alpha) * 6.0;
-            if let (Ok(bg_a), Ok(sel_a), Ok(hov_a), Ok(div_a), Ok(acc_a), Ok(txt_a), Ok(sub_a)) = (
-                self.brush_alpha(&t.bg_header, alpha),
-                self.brush_alpha(&t.bg_row_selected, alpha),
-                self.brush_alpha(&t.bg_row_hover, alpha),
-                self.brush_alpha(&t.divider, alpha),
-                self.brush_alpha(&t.accent, alpha),
-                self.brush_alpha(&t.text_primary, alpha),
-                self.brush_alpha(&t.text_secondary, alpha),
-            ) {
-                self.paint_settings_popover(
-                    state, cfg, strings, r_more, pad, h, settings_scroll, hover, slide, &bg_a,
-                    &sel_a, &hov_a, &div_a, &acc_a, &txt_a, &sub_a,
-                );
-            }
+            let _ = (r_more, settings_scroll);
         }
 
         // 9. Info bar tag selector popup (anchored upward above the Info bar on right-click)
@@ -2607,7 +2595,7 @@ impl Renderer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     fn paint_settings_popover(
         &mut self,
         state: &AppState,

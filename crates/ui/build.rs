@@ -8,6 +8,21 @@ const ICONS: &[(&str, &str)] = &[
     ("more", "more-2-line.svg"),
     ("arrow_up", "arrow-up-s-line.svg"),
     ("arrow_down", "arrow-down-s-line.svg"),
+    ("arrow_right", "arrow-right-s-line.svg"),
+    ("palette", "palette-bold.svg"),
+    ("globe", "globe-simple-bold.svg"),
+    ("shortcuts", "scissors-2-fill.svg"),
+    ("plus", "plus-bold.svg"),
+    ("moon_outline", "moon-bold.svg"),
+    ("moon_fill", "moon-fill.svg"),
+    ("sun_outline", "sun-bold.svg"),
+    ("sun_fill", "sun-fill.svg"),
+    ("desktop_outline", "ic_fluent_desktop_24_regular.svg"),
+    ("desktop_fill", "ic_fluent_desktop_24_filled.svg"),
+    ("bookmark", "bookmark.svg"),
+    ("trash", "trash.svg"),
+    ("checkmark", "checkmark.svg"),
+    ("return_back", "return-down-back.svg"),
 ];
 
 fn sanitize_svg(raw: &str) -> String {

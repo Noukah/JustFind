@@ -850,3 +850,112 @@ fn app_launcher_hybrid_prefix_store_and_frecency() {
     let loaded = AppUsageTracker::load_from(&usage_path);
     assert!(loaded.frecency_score("BlendStudio.Store!App", now) > 10.0);
 }
+
+#[test]
+fn settings_cascade_safe_triangle_hex_and_custom_themes() {
+    use desktop_search_ui::config::ThemeMode;
+    use desktop_search_ui::settings_cascade::{
+        eval_main_menu_spring, parse_user_hex, point_in_triangle, SafeTriangle,
+        SettingsCascadeState, SettingsCategory,
+    };
+    use std::time::Instant;
+
+    // 1. Safe triangle blocks diagonal glide into submenu edge, allows vertical drop outside
+    assert!(point_in_triangle((150.0, 120.0), (100.0, 100.0), (220.0, 80.0), (220.0, 300.0)));
+    assert!(!point_in_triangle((100.0, 260.0), (100.0, 100.0), (220.0, 80.0), (220.0, 300.0)));
+    let tri = SafeTriangle::toward_submenu(100.0, 100.0, 220.0, 80.0, 500.0, 300.0, true);
+    assert!(tri.contains_active(160.0, 130.0, Instant::now()));
+
+    // 2. User hex parsing & normalization
+    assert_eq!(parse_user_hex("1a2b3c"), Some("#1A2B3C".to_string()));
+    assert_eq!(parse_user_hex("#f0a"), Some("#FF00AA".to_string()));
+    assert_eq!(parse_user_hex("#ZZZZZZ"), None);
+    assert_eq!(parse_user_hex("#12345"), None);
+
+    // 3. Spring curve starts subtle and settles at (1, 1)
+    let (s0, a0) = eval_main_menu_spring(0.0);
+    let (s1, a1) = eval_main_menu_spring(1.0);
+    assert!(s0 < 1.0 && a0 < 0.01);
+    assert!((s1 - 1.0).abs() < 0.001 && (a1 - 1.0).abs() < 0.001);
+
+    // 4. Cascade state transitions: main spring -> category fade -> level-2 presets/picker mutual exclusion
+    let mut cs = SettingsCascadeState::default();
+    cs.open_main();
+    assert!(cs.main_open);
+    cs.select_category(SettingsCategory::Themes, true);
+    assert_eq!(cs.active_category, Some(SettingsCategory::Themes));
+    cs.toggle_presets();
+    assert!(cs.presets_open && cs.presets_target_alpha > 0.9);
+    cs.toggle_picker(desktop_search_ui::config::ColorTokenTarget::Accent);
+    assert!(cs.picker_open && cs.presets_target_alpha == 0.0);
+    for _ in 0..30 {
+        cs.tick(16.0);
+    }
+    assert!(!cs.presets_open && cs.picker_open && (cs.picker_alpha - 1.0).abs() < 0.01);
+
+    // Expanding label smoothly interpolates weights [Dark, Light, System]
+    cs.snap_mode_index(0);
+    assert_eq!(cs.mode_weights, [1.0, 0.0, 0.0]);
+    cs.set_mode_target(2);
+    cs.tick(48.0);
+    assert!(cs.mode_weights[0] > 0.1 && cs.mode_weights[0] < 0.9);
+    assert!(cs.mode_weights[2] > 0.1 && cs.mode_weights[2] < 0.9);
+    for _ in 0..30 {
+        cs.tick(16.0);
+    }
+    assert_eq!(cs.mode_weights, [0.0, 0.0, 1.0]);
+
+    // 5. Custom theme save / apply / delete + ThemeMode::System sync
+    let mut cfg = AppConfig::default();
+    cfg.set_custom_color(desktop_search_ui::config::ColorTokenTarget::Accent, "#E11D48".into());
+    assert!(cfg.save_custom_theme("Rojo Neón"));
+    assert_eq!(cfg.active_preset_label(true), "Rojo Neón");
+    cfg.apply_theme_mode(ThemeMode::Light, false);
+    assert!(!cfg.is_dark());
+    assert!(cfg.apply_custom_theme("rojo neón"));
+    assert_eq!(cfg.custom_accent, "#E11D48");
+    assert!(cfg.delete_custom_theme("Rojo Neón"));
+    assert!(cfg.custom_themes.is_empty());
+    cfg.theme_mode = ThemeMode::System;
+    assert!(cfg.sync_system_theme(false));
+    assert!(!cfg.is_dark());
+    assert!(!cfg.sync_system_theme(false));
+}
+
+#[test]
+fn real_themes_catalog_polarity_filter_and_json_formats() {
+    use desktop_search_ui::config::CustomTheme;
+    use desktop_search_ui::themes::{
+        filter_themes_for_polarity, load_theme_catalog, parse_theme_objects,
+    };
+
+    let catalog = load_theme_catalog();
+    assert!(catalog.iter().any(|t| t.name == "Catppuccin" && t.is_dark));
+    assert!(catalog.iter().any(|t| t.name == "Vesper" && t.is_dark));
+    assert!(catalog.iter().any(|t| t.name == "GitHub Light" && !t.is_dark));
+
+    let custom = vec![
+        CustomTheme { name: "Mi Oscuro".into(), bg: "#121212".into(), fg: "#EEEEEE".into(), accent: "#FF0055".into() },
+        CustomTheme { name: "Mi Claro".into(), bg: "#F5F5F5".into(), fg: "#111111".into(), accent: "#0066CC".into() },
+    ];
+    let darks = filter_themes_for_polarity(&catalog, &custom, true, true);
+    let lights = filter_themes_for_polarity(&catalog, &custom, false, true);
+    assert!(darks.iter().all(|t| t.is_dark));
+    assert!(lights.iter().all(|t| !t.is_dark));
+    assert!(darks.iter().any(|t| t.name == "Mi Oscuro"));
+    assert!(!darks.iter().any(|t| t.name == "Mi Claro"));
+    assert!(lights.iter().any(|t| t.name == "Mi Claro"));
+
+    // Base16 JSON + Windows Terminal `schemes` JSON parsing
+    let base16 = r#"{ "scheme": "Gruvbox Test", "base00": "282828", "base05": "ebdbb2", "base0D": "458588" }"#;
+    let parsed_b16 = parse_theme_objects(base16);
+    assert_eq!(parsed_b16.len(), 1);
+    assert_eq!(parsed_b16[0].0, "Gruvbox Test");
+    assert_eq!(parsed_b16[0].1, "#282828");
+
+    let wt = r##"{ "schemes": [ { "name": "WT Custom", "background": "#0C0C0C", "foreground": "#CCCCCC", "blue": "#3B78FF" } ] }"##;
+    let parsed_wt = parse_theme_objects(wt);
+    assert_eq!(parsed_wt.len(), 1);
+    assert_eq!(parsed_wt[0].0, "WT Custom");
+    assert_eq!(parsed_wt[0].3, "#3B78FF");
+}
