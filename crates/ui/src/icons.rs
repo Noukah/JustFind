@@ -81,6 +81,8 @@ const CHECKMARK_2X_DARK: &[u8] =
 const RETURN_BACK_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/return_back_2x.bgra"));
 const RETURN_BACK_2X_DARK: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/return_back_2x_dark.bgra"));
+const NEWS_2X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/news_2x.bgra"));
+const NEWS_2X_DARK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/news_2x_dark.bgra"));
 const TRAY_32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tray_32.rgba"));
 
 const MAX_CACHED_SYS_ICONS: usize = 256;
@@ -239,6 +241,8 @@ pub struct IconSet {
     checkmark_dark: ID2D1Bitmap,
     return_back_light: ID2D1Bitmap,
     return_back_dark: ID2D1Bitmap,
+    news_light: ID2D1Bitmap,
+    news_dark: ID2D1Bitmap,
     sys_cache: HashMap<String, Option<ID2D1Bitmap>>,
     real_cache: HashMap<String, ID2D1Bitmap>,
     real_order: VecDeque<String>,
@@ -311,6 +315,8 @@ impl IconSet {
             checkmark_dark: upload_bitmap(target, CHECKMARK_2X_DARK, 60, 60)?,
             return_back_light: upload_bitmap(target, RETURN_BACK_2X, 60, 60)?,
             return_back_dark: upload_bitmap(target, RETURN_BACK_2X_DARK, 60, 60)?,
+            news_light: upload_bitmap(target, NEWS_2X, 60, 60)?,
+            news_dark: upload_bitmap(target, NEWS_2X_DARK, 60, 60)?,
             sys_cache: HashMap::with_capacity(64),
             real_cache: HashMap::with_capacity(MAX_REAL_ICONS),
             real_order: VecDeque::with_capacity(MAX_REAL_ICONS),
@@ -336,6 +342,10 @@ impl IconSet {
             (SortOrder::Desc, true) => &self.arrow_down_light,
             (SortOrder::Desc, false) => &self.arrow_down_dark,
         }
+    }
+
+    pub fn arrow_up(&self, dark_theme: bool) -> &ID2D1Bitmap {
+        if dark_theme { &self.arrow_up_light } else { &self.arrow_up_dark }
     }
 
     pub fn arrow_down(&self, dark_theme: bool) -> &ID2D1Bitmap {
@@ -403,6 +413,10 @@ impl IconSet {
 
     pub fn return_back(&self, dark_theme: bool) -> &ID2D1Bitmap {
         if dark_theme { &self.return_back_light } else { &self.return_back_dark }
+    }
+
+    pub fn news(&self, dark_theme: bool) -> &ID2D1Bitmap {
+        if dark_theme { &self.news_light } else { &self.news_dark }
     }
 
     /// Returns the native OS shell icon for a file/folder, cached by extension

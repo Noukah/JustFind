@@ -822,6 +822,22 @@ impl Renderer {
             RectF { x: r_more.x + 4.0, y: r_more.y + 4.0, w: 22.0, h: 22.0 },
             0.92,
         );
+        if state.update_available {
+            if let Ok(b_ring) = self.brush(&t.bg_window) {
+                self.fill_rounded(
+                    RectF { x: r_more.x + r_more.w - 9.5, y: r_more.y + 2.5, w: 8.5, h: 8.5 },
+                    4.25,
+                    &b_ring,
+                );
+            }
+            if let Ok(b_dot) = self.brush("#EF4444") {
+                self.fill_rounded(
+                    RectF { x: r_more.x + r_more.w - 8.25, y: r_more.y + 3.75, w: 6.0, h: 6.0 },
+                    3.0,
+                    &b_dot,
+                );
+            }
+        }
         self.hit_boxes.push((r_more, HitTarget::BtnMore));
         top_bar_hits.push((r_more, HitTarget::BtnMore));
 

@@ -1095,10 +1095,56 @@ fn run_wizard() -> windows::core::Result<()> {
     }
 }
 
+fn do_quick_update() -> Result<(), String> {
+    let install_dir = get_reg_sz(HKEY_LOCAL_MACHINE, UNINSTALL_REG_KEY, "InstallLocation")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_INSTALL_DIR.to_string());
+    let dest = PathBuf::from(&install_dir);
+    fs::create_dir_all(&dest).map_err(|e| format!("No se pudo acceder a {install_dir}: {e}"))?;
+
+    stop_running_processes();
+
+    let svc_path = dest.join("ntfs-index-service.exe");
+    let ui_path = dest.join("desktop-search-ui.exe");
+    let uninst_path = dest.join("FileSearch-Uninstall.exe");
+
+    fs::write(&svc_path, SERVICE_EXE)
+        .map_err(|e| format!("No se pudo actualizar ntfs-index-service.exe: {e}"))?;
+    fs::write(&ui_path, UI_EXE)
+        .map_err(|e| format!("No se pudo actualizar desktop-search-ui.exe: {e}"))?;
+    if let Ok(self_exe) = std::env::current_exe() {
+        if self_exe != uninst_path {
+            let _ = fs::copy(&self_exe, &uninst_path);
+        }
+    }
+
+    // Re-register/start service (preserves user's %AppData%\NtfsFileSearch\config.toml & shortcuts)
+    if !run_hidden(&svc_path.to_string_lossy(), &["install"]) {
+        let _ = run_hidden("sc", &["start", "NtfsIndexService"]);
+    }
+    set_reg_sz(HKEY_LOCAL_MACHINE, UNINSTALL_REG_KEY, "DisplayVersion", APP_VERSION);
+
+    // Relaunch updated UI cleanly
+    let _ = Command::new(&ui_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    Ok(())
+}
+
 fn main() {
     let is_uninstall = std::env::args().any(|a| a == "--uninstall");
+    let is_update = std::env::args().any(|a| a == "--update");
     if is_uninstall {
         do_uninstall();
+    } else if is_update {
+        if let Err(e) = do_quick_update() {
+            msg_box(
+                HWND::default(),
+                APP_NAME,
+                &format!("No se pudo completar la actualización:\n\n{e}"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
     } else if let Err(e) = run_wizard() {
         msg_box(
             HWND::default(),

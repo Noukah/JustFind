@@ -11,3 +11,4 @@ pub mod settings_cascade;
 pub mod shortcuts;
 pub mod state;
 pub mod themes;
+pub mod updater;

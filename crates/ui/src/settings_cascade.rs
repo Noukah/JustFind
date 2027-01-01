@@ -1,4 +1,5 @@
-use crate::config::ColorTokenTarget;
+use crate::config::{derive_theme_tokens, hex_to_hsv, AppConfig, ColorTokenTarget, ThemePreset};
+use crate::themes::ThemeEntry;
 use std::time::Instant;
 
 pub const MAIN_MENU_SPRING_MS: f32 = 190.0;
@@ -6,26 +7,110 @@ pub const SUB_FADE_IN_MS: f32 = 140.0;
 pub const SUB_FADE_OUT_MS: f32 = 100.0;
 pub const SAFE_TRIANGLE_TIMEOUT_MS: u64 = 420;
 pub const MODE_EXPAND_TAU_MS: f32 = 48.0;
+pub const SAVE_HOVER_TAU_MS: f32 = 45.0;
+pub const HOLD_DELETE_MS: f32 = 1600.0;
+pub const PICKER_DRAG_COOLDOWN_MS: u64 = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsCategory {
     Themes,
     Language,
     Shortcuts,
+    Update,
     More,
 }
 
 impl SettingsCategory {
-    pub const ALL: [SettingsCategory; 4] = [
-        SettingsCategory::Themes,
-        SettingsCategory::Language,
-        SettingsCategory::Shortcuts,
-        SettingsCategory::More,
-    ];
+    pub fn visible_categories(update_available: bool) -> &'static [SettingsCategory] {
+        if update_available {
+            &[
+                SettingsCategory::Themes,
+                SettingsCategory::Language,
+                SettingsCategory::Shortcuts,
+                SettingsCategory::Update,
+                SettingsCategory::More,
+            ]
+        } else {
+            &[
+                SettingsCategory::Themes,
+                SettingsCategory::Language,
+                SettingsCategory::Shortcuts,
+                SettingsCategory::More,
+            ]
+        }
+    }
 }
 
-/// Evaluates the damped spring pop-up frame (`scale`, `alpha`) for the primary settings category menu,
-/// matching the feel of the FloatingBar's `SpringPop` entrance.
+/// Maps `ColorTokenTarget` to index `[0=Accent, 1=Foreground, 2=Background]`.
+pub const fn color_target_idx(tgt: ColorTokenTarget) -> usize {
+    match tgt {
+        ColorTokenTarget::Accent => 0,
+        ColorTokenTarget::Foreground => 1,
+        ColorTokenTarget::Background => 2,
+    }
+}
+
+/// In-memory snapshot captured before live-previewing presets (hover / arrow keys)
+/// so cancelling restores the user's exact prior palette with zero disk writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThemeSnapshot {
+    pub theme_preset: ThemePreset,
+    pub custom_bg: String,
+    pub custom_fg: String,
+    pub custom_accent: String,
+    pub active_custom_theme: Option<String>,
+    pub active_catalog_theme: Option<String>,
+}
+
+impl ThemeSnapshot {
+    pub fn capture(cfg: &AppConfig) -> Self {
+        Self {
+            theme_preset: cfg.theme_preset,
+            custom_bg: cfg.custom_bg.clone(),
+            custom_fg: cfg.custom_fg.clone(),
+            custom_accent: cfg.custom_accent.clone(),
+            active_custom_theme: cfg.active_custom_theme.clone(),
+            active_catalog_theme: cfg.active_catalog_theme.clone(),
+        }
+    }
+
+    pub fn restore_into(&self, cfg: &mut AppConfig) {
+        cfg.theme_preset = self.theme_preset;
+        cfg.custom_bg = self.custom_bg.clone();
+        cfg.custom_fg = self.custom_fg.clone();
+        cfg.custom_accent = self.custom_accent.clone();
+        cfg.active_custom_theme = self.active_custom_theme.clone();
+        cfg.active_catalog_theme = self.active_catalog_theme.clone();
+        cfg.theme_tokens =
+            derive_theme_tokens(&cfg.custom_bg, &cfg.custom_fg, &cfg.custom_accent);
+    }
+}
+
+/// Returns `true` when the active palette differs from ALL existing built-in, imported,
+/// and user-saved themes (preventing saving identical duplicates).
+pub fn has_unsaved_theme_changes(cfg: &AppConfig, catalog: &[ThemeEntry]) -> bool {
+    let matches_palette = |bg: &str, fg: &str, acc: &str| {
+        cfg.custom_bg.eq_ignore_ascii_case(bg)
+            && cfg.custom_fg.eq_ignore_ascii_case(fg)
+            && cfg.custom_accent.eq_ignore_ascii_case(acc)
+    };
+    if catalog
+        .iter()
+        .any(|t| matches_palette(&t.bg, &t.fg, &t.accent))
+    {
+        return false;
+    }
+    if cfg
+        .custom_themes
+        .iter()
+        .any(|t| matches_palette(&t.bg, &t.fg, &t.accent))
+    {
+        return false;
+    }
+    true
+}
+
+/// Evaluates the damped spring pop-up frame (`scale`, `alpha`) for the primary settings category menu.
 pub fn eval_main_menu_spring(progress: f32) -> (f32, f32) {
     let t = progress.clamp(0.0, 1.0);
     if t >= 1.0 {
@@ -57,8 +142,7 @@ pub fn step_fade(alpha: f32, target: f32, dt_ms: f32) -> f32 {
     }
 }
 
-/// Signed area test for whether point `p` lies inside triangle `(a, b, c)` (with generous padding
-/// on the submenu vertical edge so diagonal movement never accidentally drops the submenu).
+/// Signed area test for whether point `p` lies inside triangle `(a, b, c)`.
 pub fn point_in_triangle(
     p: (f32, f32),
     a: (f32, f32),
@@ -88,9 +172,6 @@ pub struct SafeTriangle {
 }
 
 impl SafeTriangle {
-    /// Builds a generous safe aim triangle from cursor anchor `(ax, ay)` (shifted slightly back
-    /// from the submenu edge so slight pointer jitter stays inside the cone) to the facing
-    /// vertical edge of the submenu rectangle.
     pub fn toward_submenu(
         ax: f32,
         ay: f32,
@@ -142,10 +223,7 @@ pub fn parse_user_hex(input: &str) -> Option<String> {
     } else if s.len() == 3 {
         let bytes = s.as_bytes();
         let (r, g, b) = (bytes[0] as char, bytes[1] as char, bytes[2] as char);
-        Some(format!(
-            "#{r}{r}{g}{g}{b}{b}"
-        )
-        .to_ascii_uppercase())
+        Some(format!("#{r}{r}{g}{g}{b}{b}").to_ascii_uppercase())
     } else {
         None
     }
@@ -164,20 +242,35 @@ pub struct SettingsCascadeState {
     pub presets_alpha: f32,
     pub presets_target_alpha: f32,
     pub presets_scroll: usize,
+    pub presets_highlight: Option<usize>,
+    pub presets_snapshot: Option<ThemeSnapshot>,
     pub picker_open: bool,
     pub picker_alpha: f32,
     pub picker_target_alpha: f32,
     pub picker_target: ColorTokenTarget,
+    /// Persistent HSV state per channel `[Accent, Foreground, Background]` so dragging to pure
+    /// white (`s = 0`) or pure black (`v = 0`) never snaps the hue bar back to red (`0°`).
+    pub picker_hsv: [(f32, f32, f32); 3],
+    pub picker_drag_cooldown_until: Option<Instant>,
     pub editing_hex: Option<ColorTokenTarget>,
     pub hex_buf: String,
+    pub hex_select_all: bool,
     pub saving_theme: bool,
     pub theme_name_buf: String,
+    /// Animated opacity fraction `0.0..=1.0` for the `Guardar tema` button hover (`0.30 -> 0.70`).
+    pub save_hover_frac: f32,
+    pub save_hovered: bool,
+    /// Hold-to-delete progress state for custom theme trash icon: `(visible_idx, theme_name, started_at)`.
+    pub trash_hold: Option<(usize, String, Instant)>,
     pub safe_triangle: Option<SafeTriangle>,
     pub pending_category: Option<SettingsCategory>,
     pub last_main_cursor: Option<(f32, f32)>,
     /// Expanding-label animation weights `[Dark, Light, System]` in `0.0..=1.0`.
     pub mode_weights: [f32; 3],
     pub mode_target_idx: usize,
+    /// Controls dynamic insertion of the `Update ●` row between `Atajos` and `Más`.
+    pub update_available: bool,
+    pub shortcut_error: Option<(String, Instant)>,
 }
 
 impl Default for SettingsCascadeState {
@@ -194,24 +287,73 @@ impl Default for SettingsCascadeState {
             presets_alpha: 0.0,
             presets_target_alpha: 0.0,
             presets_scroll: 0,
+            presets_highlight: None,
+            presets_snapshot: None,
             picker_open: false,
             picker_alpha: 0.0,
             picker_target_alpha: 0.0,
             picker_target: ColorTokenTarget::Accent,
+            picker_hsv: [(217.0, 0.76, 0.96), (240.0, 0.01, 0.96), (240.0, 0.11, 0.11)],
+            picker_drag_cooldown_until: None,
             editing_hex: None,
             hex_buf: String::new(),
+            hex_select_all: false,
             saving_theme: false,
             theme_name_buf: String::new(),
+            save_hover_frac: 0.0,
+            save_hovered: false,
+            trash_hold: None,
             safe_triangle: None,
             pending_category: None,
             last_main_cursor: None,
             mode_weights: [1.0, 0.0, 0.0],
             mode_target_idx: 0,
+            update_available: false,
+            shortcut_error: None,
         }
     }
 }
 
 impl SettingsCascadeState {
+    /// Returns `true` when any level-2 dropdown or inline editor is active, locking
+    /// hover-based switching on the primary category menu so accidental crossings never close it.
+    pub fn hover_locked_by_level2(&self) -> bool {
+        (self.presets_open && self.presets_target_alpha > 0.5)
+            || (self.picker_open && self.picker_target_alpha > 0.5)
+            || self.editing_hex.is_some()
+            || self.saving_theme
+            || self
+                .picker_drag_cooldown_until
+                .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn sync_picker_hsv_from_config(&mut self, cfg: &AppConfig) {
+        self.picker_hsv[0] = hex_to_hsv(&cfg.custom_accent);
+        self.picker_hsv[1] = hex_to_hsv(&cfg.custom_fg);
+        self.picker_hsv[2] = hex_to_hsv(&cfg.custom_bg);
+    }
+
+    pub fn sync_single_picker_hsv(&mut self, tgt: ColorTokenTarget, hex: &str) {
+        let idx = color_target_idx(tgt);
+        let (h, s, v) = hex_to_hsv(hex);
+        let keep_h = if s < 0.005 || v < 0.005 {
+            self.picker_hsv[idx].0
+        } else {
+            h
+        };
+        self.picker_hsv[idx] = (keep_h, s, v);
+    }
+
+    pub fn trash_hold_progress(&self, idx: usize, now: Instant) -> f32 {
+        match &self.trash_hold {
+            Some((h_idx, _, started)) if *h_idx == idx => {
+                (now.saturating_duration_since(*started).as_secs_f32() * 1000.0 / HOLD_DELETE_MS)
+                    .clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        }
+    }
+
     pub fn snap_mode_index(&mut self, idx: usize) {
         let clamped = idx.min(2);
         self.mode_target_idx = clamped;
@@ -235,7 +377,11 @@ impl SettingsCascadeState {
         self.sub_target_alpha = 0.0;
         self.close_level2_immediate();
         self.editing_hex = None;
+        self.hex_select_all = false;
         self.saving_theme = false;
+        self.save_hovered = false;
+        self.save_hover_frac = 0.0;
+        self.trash_hold = None;
         self.safe_triangle = None;
         self.pending_category = None;
         self.last_main_cursor = None;
@@ -247,7 +393,9 @@ impl SettingsCascadeState {
         self.presets_target_alpha = 0.0;
         self.picker_target_alpha = 0.0;
         self.editing_hex = None;
+        self.hex_select_all = false;
         self.saving_theme = false;
+        self.trash_hold = None;
         self.safe_triangle = None;
         self.pending_category = None;
         self.last_main_cursor = None;
@@ -262,7 +410,11 @@ impl SettingsCascadeState {
         self.sub_target_alpha = 0.0;
         self.close_level2_immediate();
         self.editing_hex = None;
+        self.hex_select_all = false;
         self.saving_theme = false;
+        self.save_hovered = false;
+        self.save_hover_frac = 0.0;
+        self.trash_hold = None;
         self.safe_triangle = None;
         self.pending_category = None;
         self.last_main_cursor = None;
@@ -272,6 +424,9 @@ impl SettingsCascadeState {
         self.presets_open = false;
         self.presets_alpha = 0.0;
         self.presets_target_alpha = 0.0;
+        self.presets_highlight = None;
+        self.presets_snapshot = None;
+        self.trash_hold = None;
         self.picker_open = false;
         self.picker_alpha = 0.0;
         self.picker_target_alpha = 0.0;
@@ -283,7 +438,9 @@ impl SettingsCascadeState {
             self.presets_target_alpha = 0.0;
             self.picker_target_alpha = 0.0;
             self.editing_hex = None;
+            self.hex_select_all = false;
             self.saving_theme = false;
+            self.trash_hold = None;
         }
         self.active_category = Some(cat);
         if changed || restart_fade || self.sub_target_alpha < 0.99 {
@@ -292,23 +449,50 @@ impl SettingsCascadeState {
         }
     }
 
-    pub fn toggle_presets(&mut self) {
+    pub fn toggle_presets(&mut self, cfg: &AppConfig) -> Option<ThemeSnapshot> {
         if self.presets_open && self.presets_target_alpha > 0.5 {
             self.presets_target_alpha = 0.0;
+            self.trash_hold = None;
+            self.presets_highlight = None;
+            self.presets_snapshot.take()
         } else {
             self.picker_target_alpha = 0.0;
             self.presets_open = true;
             self.presets_alpha = self.presets_alpha.min(0.1);
             self.presets_target_alpha = 1.0;
+            self.presets_snapshot = Some(ThemeSnapshot::capture(cfg));
+            self.presets_highlight = None;
+            None
         }
     }
 
-    pub fn toggle_picker(&mut self, target: ColorTokenTarget) {
+    pub fn commit_presets_selection(&mut self) {
+        self.presets_snapshot = None;
+        self.presets_target_alpha = 0.0;
+        self.presets_highlight = None;
+        self.trash_hold = None;
+    }
+
+    pub fn cancel_presets_preview(&mut self, cfg: &mut AppConfig) -> bool {
+        self.presets_target_alpha = 0.0;
+        self.presets_highlight = None;
+        self.trash_hold = None;
+        if let Some(snap) = self.presets_snapshot.take() {
+            snap.restore_into(cfg);
+            self.sync_picker_hsv_from_config(cfg);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_picker(&mut self, target: ColorTokenTarget, cfg: &AppConfig) {
         if self.picker_open && self.picker_target_alpha > 0.5 && self.picker_target == target {
             self.picker_target_alpha = 0.0;
         } else {
             self.presets_target_alpha = 0.0;
             self.picker_target = target;
+            self.sync_single_picker_hsv(target, cfg.get_custom_color(target));
             self.picker_open = true;
             self.picker_alpha = self.picker_alpha.min(0.1);
             self.picker_target_alpha = 1.0;
@@ -391,6 +575,27 @@ impl SettingsCascadeState {
                 active = true;
             } else {
                 self.mode_weights[i] = tgt;
+            }
+        }
+
+        // Smooth hover transition on `Guardar tema` button (30% <-> 70% accent opacity).
+        let sk = (1.0 - (-dt_ms / SAVE_HOVER_TAU_MS).exp()).clamp(0.05, 1.0);
+        let stgt = if self.save_hovered { 1.0 } else { 0.0 };
+        if (self.save_hover_frac - stgt).abs() > 0.005 {
+            self.save_hover_frac += (stgt - self.save_hover_frac) * sk;
+            active = true;
+        } else {
+            self.save_hover_frac = stgt;
+        }
+
+        if self.trash_hold.is_some() {
+            active = true;
+        }
+
+        if let Some((_, until)) = self.shortcut_error {
+            if Instant::now() >= until {
+                self.shortcut_error = None;
+                active = true;
             }
         }
 

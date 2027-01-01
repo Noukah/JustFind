@@ -1,0 +1,20 @@
+PackageIdentifier: Noukah.JustFind
+PackageVersion: 0.2.0
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.17763.0
+InstallerType: exe
+Scope: machine
+InstallModes:
+  - interactive
+  - silent
+InstallerSwitches:
+  Silent: --update
+  SilentWithProgress: --update
+UpgradeBehavior: install
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Noukah/JustFind/releases/download/v0.2.0/FileSearch-Setup.exe
+    InstallerSha256: B4ED85619003CF93932DA957848B3F73D13EB4D01AD071A4997BB9146E1B3ABB
+ManifestType: installer
+ManifestVersion: 1.6.0

@@ -211,7 +211,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "desktop-search-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "file-index-core",
  "resvg",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "file-index-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bincode",
  "bytemuck",
@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "ntfs-index-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "file-index-core",
  "tempfile",

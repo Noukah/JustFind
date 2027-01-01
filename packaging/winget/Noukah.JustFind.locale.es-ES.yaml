@@ -1,0 +1,21 @@
+PackageIdentifier: Noukah.JustFind
+PackageVersion: 0.2.0
+PackageLocale: es-ES
+Publisher: Noukah
+PublisherUrl: https://github.com/Noukah
+PublisherSupportUrl: https://github.com/Noukah/JustFind/issues
+PackageName: JustFind
+PackageUrl: https://github.com/Noukah/JustFind
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/Noukah/JustFind/blob/main/LICENSE-MIT
+ShortDescription: Búsqueda instantánea NTFS y lanzador híbrido de aplicaciones en Rust para Windows.
+Tags:
+  - file-search
+  - ntfs
+  - everything
+  - rust
+  - launcher
+  - windows
+ReleaseNotesUrl: https://github.com/Noukah/JustFind/releases
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

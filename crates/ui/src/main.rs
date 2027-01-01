@@ -15,7 +15,7 @@ use desktop_search_ui::apps::{
     WM_APPS_LOADED,
 };
 use desktop_search_ui::config::{
-    hex_to_hsv, hsv_to_hex, AppConfig, HotkeyConfig, QueryHistory, TableColumn, ThemeMode,
+    derive_theme_tokens, AppConfig, HotkeyConfig, QueryHistory, TableColumn, ThemeMode,
     ThemePreset,
 };
 use desktop_search_ui::crash_guard;
@@ -28,17 +28,24 @@ use desktop_search_ui::i18n::{resolve_strings, Strings};
 use desktop_search_ui::metadata::{MetadataCache, WM_METADATA_READY};
 use desktop_search_ui::quicklook::{QuickLookClient, QuickLookCommand, WM_QUICKLOOK_STATUS};
 use desktop_search_ui::settings_cascade::{
-    parse_user_hex, SafeTriangle, SettingsCascadeState,
+    color_target_idx, has_unsaved_theme_changes, parse_user_hex, SafeTriangle,
+    SettingsCascadeState, SettingsCategory, PICKER_DRAG_COOLDOWN_MS,
 };
 use desktop_search_ui::shortcuts::{resolve_shortcut, KeyEvent, LogicalKey, ShortcutCommand};
 use desktop_search_ui::themes::{load_theme_catalog, ThemeSource};
+use desktop_search_ui::updater::{
+    launch_installer_update, UpdateEvent, UpdaterHandle, UPDATE_CHECK_INTERVAL_SECS,
+    WM_UPDATE_EVENT,
+};
 use desktop_search_ui::state::{
     join_row_path, AppState, FloatingEntranceStyle, HotkeySlot, RowActionFocus, UiAction,
     WindowMode, FLOATING_MAX_ROWS, FLOATING_W, MAX_MULTI_SELECT,
 };
 use pipe_client::{PipeClient, PipeMsg, WM_PIPE_EVENT};
 use renderer::{default_main_size, HitTarget, Renderer, SETTINGS_CONTENT_H};
-use settings_window::{CascadeHit, PopupKind, SettingsWindowManager, PRESETS_MAX_VISIBLE};
+use settings_window::{
+    CascadeHit, PopupKind, SettingsWindowManager, UpdateView, PRESETS_MAX_VISIBLE,
+};
 use vsync::{VsyncPacer, WM_VSYNC_TICK};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -64,9 +71,9 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_F10, VK_F11, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_COMMA,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_APPS,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F10, VK_F11, VK_F5, VK_HOME,
+    VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_COMMA, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
@@ -81,9 +88,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, WM_ACTIVATEAPP, WM_CHAR,
     WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_USER, MA_NOACTIVATE, WNDCLASSW,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_MOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SETICON, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_USER, MA_NOACTIVATE, WNDCLASSW,
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
     WS_POPUP,
 };
@@ -97,6 +104,8 @@ const QUICKLOOK_SWITCH_TIMER_ID: usize = 6;
 const FOLDER_COUNT_TIMER_ID: usize = 7;
 const DRAG_AUTOSCROLL_TIMER_ID: usize = 8;
 const SAFE_TRIANGLE_TIMER_ID: usize = 9;
+const TRASH_HOLD_TIMER_ID: usize = 10;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 fn theme_mode_idx(mode: ThemeMode) -> usize {
     match mode {
@@ -160,6 +169,8 @@ struct UiRuntime {
     renderer: Renderer,
     pipe: PipeClient,
     quicklook: QuickLookClient,
+    updater: UpdaterHandle,
+    manual_update_check: bool,
     app_loader: AppCatalogLoader,
     folder_loader: FolderTreeLoader,
     tree_req_id: u64,
@@ -793,10 +804,11 @@ impl UiRuntime {
                     }
                     Err(e) => {
                         let _ = shell_win32::register_global_hotkey(self.hwnd, &self.config.hotkey);
-                        self.state.status_error = Some(format!(
-                            "Atajo {} ocupado ({e})",
-                            new_cfg.display_label()
-                        ));
+                        let msg = format!("Atajo {} ocupado ({e})", new_cfg.display_label());
+                        self.state.status_error = Some(msg.clone());
+                        self.cascade.shortcut_error =
+                            Some((msg, Instant::now() + Duration::from_secs(3)));
+                        self.start_anim_timer();
                     }
                 }
             }
@@ -1782,12 +1794,19 @@ impl UiRuntime {
         self.state.settings_open = true;
         self.cascade.open_main();
         self.cascade.snap_mode_index(theme_mode_idx(self.config.theme_mode));
+        self.cascade.sync_picker_hsv_from_config(&self.config);
         self.update_settings_anchor();
         self.sync_settings_popups();
         self.start_anim_timer();
     }
 
     fn close_settings_cascade(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TRASH_HOLD_TIMER_ID);
+        }
+        if self.cascade.cancel_presets_preview(&mut self.config) {
+            self.apply_theme_refresh();
+        }
         if self.cascade.main_open && !self.cascade.main_closing {
             self.cascade.close_all();
             self.cascade.main_anim_elapsed_ms = 0.0;
@@ -1802,16 +1821,26 @@ impl UiRuntime {
     fn close_settings_cascade_immediate(&mut self) {
         unsafe {
             let _ = KillTimer(self.hwnd, SAFE_TRIANGLE_TIMER_ID);
+            let _ = KillTimer(self.hwnd, TRASH_HOLD_TIMER_ID);
             if self.dragging_popup_sv || self.dragging_popup_hue {
                 let _ = ReleaseCapture();
             }
         }
+        let restored = self.cascade.cancel_presets_preview(&mut self.config);
         self.cascade.close_all_immediate();
         self.settings_win.hide_all();
         self.state.settings_open = false;
         self.state.editing_app_prefix = false;
         self.dragging_popup_sv = false;
         self.dragging_popup_hue = false;
+        if restored {
+            shell_win32::set_window_chrome(
+                self.hwnd,
+                self.state.mode == WindowMode::MainWindow,
+                self.config.is_dark(),
+            );
+            self.invalidate();
+        }
     }
 
     fn close_all_menus_on_deactivate(&mut self) {
@@ -1847,11 +1876,21 @@ impl UiRuntime {
     }
 
     fn sync_settings_popups(&mut self) {
+        let show_update = self.updater.available.is_some() && !self.updater.dismissed;
+        self.state.update_available = show_update;
+        self.cascade.update_available = show_update;
         if !self.cascade.main_open || self.state.mode != WindowMode::MainWindow {
             self.settings_win.hide_all();
             return;
         }
         self.update_settings_anchor();
+        let update_view = UpdateView {
+            info: self.updater.available.as_ref(),
+            checking: self.updater.checking,
+            downloading: self.updater.downloading,
+            download_pct: self.updater.download_pct,
+            error: self.updater.last_error.as_deref(),
+        };
         self.settings_win.sync_and_render(
             self.hwnd,
             settings_popup_wndproc,
@@ -1860,7 +1899,64 @@ impl UiRuntime {
             &self.state,
             &self.config,
             self.strings,
+            update_view,
         );
+    }
+
+    fn preview_preset_at(&mut self, idx: usize) {
+        let Some(entry) = self.settings_win.last_visible_presets.get(idx).cloned() else {
+            return;
+        };
+        if self.cascade.presets_highlight == Some(idx) {
+            return;
+        }
+        self.cascade.presets_highlight = Some(idx);
+        self.config.custom_bg = entry.bg;
+        self.config.custom_fg = entry.fg;
+        self.config.custom_accent = entry.accent;
+        match entry.source {
+            ThemeSource::UserSaved => {
+                self.config.theme_preset = ThemePreset::Custom;
+                self.config.active_custom_theme = Some(entry.name);
+                self.config.active_catalog_theme = None;
+            }
+            ThemeSource::Builtin | ThemeSource::ImportedLocal => {
+                self.config.theme_preset = ThemePreset::Custom;
+                self.config.active_custom_theme = None;
+                self.config.active_catalog_theme = Some(entry.name);
+            }
+        }
+        self.config.theme_tokens = derive_theme_tokens(
+            &self.config.custom_bg,
+            &self.config.custom_fg,
+            &self.config.custom_accent,
+        );
+        self.cascade.sync_picker_hsv_from_config(&self.config);
+        self.apply_theme_refresh();
+    }
+
+    fn commit_preset_at(&mut self, idx: usize) {
+        let Some(entry) = self.settings_win.last_visible_presets.get(idx).cloned() else {
+            return;
+        };
+        match entry.source {
+            ThemeSource::UserSaved => {
+                self.config.apply_custom_theme(&entry.name);
+            }
+            ThemeSource::Builtin | ThemeSource::ImportedLocal => {
+                self.config.apply_catalog_palette(
+                    &entry.name,
+                    &entry.bg,
+                    &entry.fg,
+                    &entry.accent,
+                );
+            }
+        }
+        self.cascade.commit_presets_selection();
+        self.cascade.sync_picker_hsv_from_config(&self.config);
+        let _ = self.config.save_to(&self.config_path);
+        self.start_anim_timer();
+        self.apply_theme_refresh();
     }
 
     fn apply_theme_refresh(&mut self) {
@@ -1882,8 +1978,11 @@ impl UiRuntime {
         let s = ((dip_x - rx) / rw).clamp(0.0, 1.0);
         let v = 1.0 - ((dip_y - ry) / rh).clamp(0.0, 1.0);
         let tgt = self.cascade.picker_target;
-        let (h, _, _) = hex_to_hsv(self.config.get_custom_color(tgt));
-        self.config.set_custom_color(tgt, hsv_to_hex(h, s, v));
+        let idx = color_target_idx(tgt);
+        let h = self.cascade.picker_hsv[idx].0;
+        self.cascade.picker_hsv[idx] = (h, s, v);
+        self.config
+            .set_custom_color(tgt, desktop_search_ui::config::hsv_to_hex(h, s, v));
         self.apply_theme_refresh();
     }
 
@@ -1894,9 +1993,11 @@ impl UiRuntime {
         }
         let h = ((dip_x - rx) / rw).clamp(0.0, 1.0) * 359.5;
         let tgt = self.cascade.picker_target;
-        let (_, s, v) = hex_to_hsv(self.config.get_custom_color(tgt));
+        let idx = color_target_idx(tgt);
+        let (_, s, v) = self.cascade.picker_hsv[idx];
+        self.cascade.picker_hsv[idx] = (h, s, v);
         self.config
-            .set_custom_color(tgt, hsv_to_hex(h, s.max(0.01), v.max(0.01)));
+            .set_custom_color(tgt, desktop_search_ui::config::hsv_to_hex(h, s, v));
         self.apply_theme_refresh();
     }
 
@@ -1910,6 +2011,34 @@ impl UiRuntime {
             return;
         }
         let hit = self.settings_win.hit_test(kind, dip_x, dip_y);
+
+        // Track `Guardar tema` animated hover (30% <-> 70% accent opacity).
+        let next_save_hovered = kind == PopupKind::Sub && hit == CascadeHit::SaveThemeBtn;
+        if self.cascade.save_hovered != next_save_hovered {
+            self.cascade.save_hovered = next_save_hovered;
+            self.start_anim_timer();
+        }
+
+        // Cancel hold-to-delete if pointer leaves the active trash button.
+        if let Some((h_idx, _, _)) = &self.cascade.trash_hold {
+            let still_on = kind == PopupKind::Presets
+                && matches!(hit, CascadeHit::PresetCustomDelete(i) if i == *h_idx);
+            if !still_on {
+                self.cascade.trash_hold = None;
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TRASH_HOLD_TIMER_ID);
+                }
+                self.sync_settings_popups();
+            }
+        }
+
+        // Live-preview presets on hover (zero disk writes until clicked).
+        if kind == PopupKind::Presets {
+            if let CascadeHit::PresetEntry(idx) = &hit {
+                self.preview_preset_at(*idx);
+            }
+        }
+
         if kind != PopupKind::Main {
             // Pointer safely entered the submenu (or level-2 popup): cancel any pending category switch.
             if self.cascade.pending_category.take().is_some() {
@@ -1920,6 +2049,23 @@ impl UiRuntime {
             self.cascade.safe_triangle = None;
         }
         if kind == PopupKind::Main {
+            // Lock category hover switching while any level-2 popup or inline edit is open
+            // (explicit click required to change category so crossing over never loses the picker).
+            if self.cascade.hover_locked_by_level2() {
+                if self.cascade.pending_category.take().is_some() {
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, SAFE_TRIANGLE_TIMER_ID);
+                    }
+                }
+                self.cascade.safe_triangle = None;
+                if self.settings_win.hover_popup != Some(kind) || self.settings_win.hover_hit != hit
+                {
+                    self.settings_win.hover_popup = Some(kind);
+                    self.settings_win.hover_hit = hit;
+                    self.sync_settings_popups();
+                }
+                return;
+            }
             let mut pt = POINT::default();
             let _ = unsafe { GetCursorPos(&mut pt) };
             let px = pt.x as f32;
@@ -2014,6 +2160,7 @@ impl UiRuntime {
 
     fn handle_popup_click(&mut self, kind: PopupKind, hwnd_popup: HWND, dip_x: f32, dip_y: f32) {
         let hit = self.settings_win.hit_test(kind, dip_x, dip_y);
+        self.settings_win.pressed_hit = hit.clone();
         // Clicking anywhere else in the submenu commits/cancels inline edits cleanly.
         if !matches!(hit, CascadeHit::ColorHex(_)) && self.cascade.editing_hex.is_some() {
             self.commit_hex_edit();
@@ -2022,8 +2169,19 @@ impl UiRuntime {
             self.cascade.saving_theme = false;
             self.cascade.theme_name_buf.clear();
         }
+        if !matches!(hit, CascadeHit::PresetCustomDelete(_)) && self.cascade.trash_hold.is_some() {
+            self.cascade.trash_hold = None;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TRASH_HOLD_TIMER_ID);
+            }
+        }
         match hit {
             CascadeHit::Category(cat) => {
+                if self.cascade.active_category != Some(cat)
+                    && self.cascade.cancel_presets_preview(&mut self.config)
+                {
+                    self.apply_theme_refresh();
+                }
                 self.cascade.safe_triangle = None;
                 self.cascade.select_category(cat, true);
                 self.set_capturing_hotkey(None);
@@ -2032,31 +2190,49 @@ impl UiRuntime {
                 self.sync_settings_popups();
             }
             CascadeHit::ThemeModeBtn(mode) => {
+                let _ = self.cascade.cancel_presets_preview(&mut self.config);
                 let sys_dark = shell_win32::is_system_dark_mode();
                 self.config.apply_theme_mode(mode, sys_dark);
                 self.cascade.set_mode_target(theme_mode_idx(mode));
                 self.cascade.presets_scroll = 0;
+                self.cascade.sync_picker_hsv_from_config(&self.config);
                 let _ = self.config.save_to(&self.config_path);
                 self.start_anim_timer();
                 self.apply_theme_refresh();
             }
             CascadeHit::ResetThemeBtn => {
-                let reset_preset = if self.config.is_dark() {
-                    ThemePreset::DarkUnified
+                if !self.config.is_default_palette() {
+                    let _ = self.cascade.cancel_presets_preview(&mut self.config);
+                    let reset_preset = if self.config.is_dark() {
+                        ThemePreset::DarkUnified
+                    } else {
+                        ThemePreset::LightUnified
+                    };
+                    self.config.apply_preset(reset_preset);
+                    self.cascade.sync_picker_hsv_from_config(&self.config);
+                    let _ = self.config.save_to(&self.config_path);
+                    self.show_toast(self.strings.settings_theme_reset.to_string(), 1600);
+                    self.apply_theme_refresh();
                 } else {
-                    ThemePreset::LightUnified
-                };
-                self.config.apply_preset(reset_preset);
-                let _ = self.config.save_to(&self.config_path);
-                self.apply_theme_refresh();
+                    self.sync_settings_popups();
+                }
             }
             CascadeHit::PresetsBtn => {
-                self.cascade.toggle_presets();
-                self.start_anim_timer();
-                self.sync_settings_popups();
+                if let Some(snap) = self.cascade.toggle_presets(&self.config) {
+                    snap.restore_into(&mut self.config);
+                    self.cascade.sync_picker_hsv_from_config(&self.config);
+                    self.start_anim_timer();
+                    self.apply_theme_refresh();
+                } else {
+                    self.start_anim_timer();
+                    self.sync_settings_popups();
+                }
             }
             CascadeHit::ColorSwatch(tgt) => {
-                self.cascade.toggle_picker(tgt);
+                if self.cascade.cancel_presets_preview(&mut self.config) {
+                    self.apply_theme_refresh();
+                }
+                self.cascade.toggle_picker(tgt, &self.config);
                 self.start_anim_timer();
                 self.sync_settings_popups();
             }
@@ -2064,45 +2240,43 @@ impl UiRuntime {
                 if self.cascade.editing_hex != Some(tgt) {
                     self.cascade.editing_hex = Some(tgt);
                     self.cascade.hex_buf = self.config.get_custom_color(tgt).to_ascii_uppercase();
+                    self.cascade.hex_select_all = true;
                 }
                 self.sync_settings_popups();
             }
             CascadeHit::SaveThemeBtn => {
-                if !self.cascade.saving_theme {
+                if has_unsaved_theme_changes(&self.config, &self.settings_win.theme_catalog)
+                    && !self.cascade.saving_theme
+                {
                     self.cascade.saving_theme = true;
                     self.cascade.theme_name_buf.clear();
-                    self.sync_settings_popups();
                 }
+                self.sync_settings_popups();
             }
             CascadeHit::PresetEntry(idx) => {
-                if let Some(entry) = self.settings_win.last_visible_presets.get(idx).cloned() {
-                    match entry.source {
-                        ThemeSource::UserSaved => {
-                            self.config.apply_custom_theme(&entry.name);
-                        }
-                        ThemeSource::Builtin | ThemeSource::ImportedLocal => {
-                            self.config.apply_catalog_palette(
-                                &entry.name,
-                                &entry.bg,
-                                &entry.fg,
-                                &entry.accent,
-                            );
-                        }
-                    }
-                    let _ = self.config.save_to(&self.config_path);
-                    self.cascade.presets_target_alpha = 0.0;
-                    self.start_anim_timer();
-                    self.apply_theme_refresh();
-                }
+                self.commit_preset_at(idx);
             }
             CascadeHit::PresetCustomDelete(idx) => {
                 if let Some(entry) = self.settings_win.last_visible_presets.get(idx).cloned() {
                     if entry.source == ThemeSource::UserSaved {
-                        self.config.delete_custom_theme(&entry.name);
-                        let _ = self.config.save_to(&self.config_path);
-                        self.apply_theme_refresh();
+                        self.cascade.trash_hold = Some((idx, entry.name, Instant::now()));
+                        unsafe {
+                            SetTimer(self.hwnd, TRASH_HOLD_TIMER_ID, 33, None);
+                        }
+                        self.start_anim_timer();
+                        self.sync_settings_popups();
                     }
                 }
+            }
+            CascadeHit::PresetScrollMore => {
+                let total = self.settings_win.last_visible_presets.len();
+                let max_sc = total.saturating_sub(PRESETS_MAX_VISIBLE);
+                self.cascade.presets_scroll = (self.cascade.presets_scroll + 3).min(max_sc);
+                self.sync_settings_popups();
+            }
+            CascadeHit::PresetScrollUp => {
+                self.cascade.presets_scroll = self.cascade.presets_scroll.saturating_sub(3);
+                self.sync_settings_popups();
             }
             CascadeHit::PickerSvPad => {
                 self.dragging_popup_sv = true;
@@ -2164,6 +2338,23 @@ impl UiRuntime {
                 }
                 self.sync_settings_popups();
             }
+            CascadeHit::UpdateNowBtn => {
+                if let Some(info) = self.updater.available.clone() {
+                    self.updater.spawn_download(info);
+                    self.sync_settings_popups();
+                }
+            }
+            CascadeHit::UpdateLaterBtn => {
+                self.updater.dismissed = true;
+                self.state.update_available = false;
+                self.cascade.update_available = false;
+                if self.cascade.active_category == Some(SettingsCategory::Update) {
+                    self.cascade.active_category = None;
+                    self.cascade.sub_target_alpha = 0.0;
+                }
+                self.invalidate();
+                self.sync_settings_popups();
+            }
             CascadeHit::MoreEntrance(is_center) => {
                 self.config.floating_center_expand = is_center;
                 self.state.floating_entrance_style = if is_center {
@@ -2196,6 +2387,17 @@ impl UiRuntime {
                 let _ = self.config.save_to(&self.config_path);
                 self.sync_settings_popups();
             }
+            CascadeHit::MoreAutoUpdates => {
+                self.config.auto_check_updates = !self.config.auto_check_updates;
+                let _ = self.config.save_to(&self.config_path);
+                self.sync_settings_popups();
+            }
+            CascadeHit::MoreCheckUpdatesBtn => {
+                self.manual_update_check = true;
+                self.updater.dismissed = false;
+                self.updater.spawn_check();
+                self.sync_settings_popups();
+            }
             CascadeHit::MoreOpenFloating => {
                 self.close_settings_cascade_immediate();
                 self.set_capturing_hotkey(None);
@@ -2209,9 +2411,11 @@ impl UiRuntime {
     }
 
     fn commit_hex_edit(&mut self) {
+        self.cascade.hex_select_all = false;
         if let Some(tgt) = self.cascade.editing_hex.take() {
             if let Some(norm) = parse_user_hex(&self.cascade.hex_buf) {
-                self.config.set_custom_color(tgt, norm);
+                self.config.set_custom_color(tgt, norm.clone());
+                self.cascade.sync_single_picker_hsv(tgt, &norm);
                 let _ = self.config.save_to(&self.config_path);
                 self.apply_theme_refresh();
             } else {
@@ -2229,8 +2433,11 @@ impl UiRuntime {
         let s = ((dip_x - r.x) / r.w).clamp(0.0, 1.0);
         let v = 1.0 - ((dip_y - r.y) / r.h).clamp(0.0, 1.0);
         let tgt = self.renderer.active_color_target;
-        let (h, _, _) = hex_to_hsv(self.config.get_custom_color(tgt));
-        self.config.set_custom_color(tgt, hsv_to_hex(h, s, v));
+        let idx = color_target_idx(tgt);
+        let h = self.cascade.picker_hsv[idx].0;
+        self.cascade.picker_hsv[idx] = (h, s, v);
+        self.config
+            .set_custom_color(tgt, desktop_search_ui::config::hsv_to_hex(h, s, v));
         shell_win32::set_window_chrome(
             self.hwnd,
             self.state.mode == WindowMode::MainWindow,
@@ -2246,8 +2453,11 @@ impl UiRuntime {
         }
         let h = ((dip_x - r.x) / r.w).clamp(0.0, 1.0) * 359.5;
         let tgt = self.renderer.active_color_target;
-        let (_, s, v) = hex_to_hsv(self.config.get_custom_color(tgt));
-        self.config.set_custom_color(tgt, hsv_to_hex(h, s.max(0.01), v.max(0.01)));
+        let idx = color_target_idx(tgt);
+        let (_, s, v) = self.cascade.picker_hsv[idx];
+        self.cascade.picker_hsv[idx] = (h, s, v);
+        self.config
+            .set_custom_color(tgt, desktop_search_ui::config::hsv_to_hex(h, s, v));
         shell_win32::set_window_chrome(
             self.hwnd,
             self.state.mode == WindowMode::MainWindow,
@@ -3065,6 +3275,32 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                                     }
                                 }
                             }
+                        } else if timer_id == TRASH_HOLD_TIMER_ID {
+                            let lbtn = (GetKeyState(0x01) as u16 & 0x8000) != 0;
+                            if !lbtn {
+                                let _ = KillTimer(hwnd, TRASH_HOLD_TIMER_ID);
+                                if rt.cascade.trash_hold.take().is_some() {
+                                    rt.sync_settings_popups();
+                                }
+                            } else if let Some((h_idx, h_name, _)) = rt.cascade.trash_hold.clone() {
+                                let prog = rt.cascade.trash_hold_progress(h_idx, Instant::now());
+                                if prog >= 1.0 {
+                                    let _ = KillTimer(hwnd, TRASH_HOLD_TIMER_ID);
+                                    rt.cascade.trash_hold = None;
+                                    if rt.config.delete_custom_theme(&h_name) {
+                                        let _ = rt.config.save_to(&rt.config_path);
+                                        rt.show_toast(
+                                            rt.strings.settings_theme_deleted.to_string(),
+                                            1800,
+                                        );
+                                    }
+                                    rt.apply_theme_refresh();
+                                } else {
+                                    rt.sync_settings_popups();
+                                }
+                            } else {
+                                let _ = KillTimer(hwnd, TRASH_HOLD_TIMER_ID);
+                            }
                         } else if timer_id == DRAG_AUTOSCROLL_TIMER_ID {
                             let lbtn = (GetKeyState(0x01) as u16 & 0x8000) != 0;
                             if !lbtn || rt.drag_select_anchor.is_none() {
@@ -3270,6 +3506,89 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             LRESULT(0)
         }
+        WM_UPDATE_EVENT => {
+            let mut ready_path: Option<PathBuf> = None;
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        let events: Vec<UpdateEvent> = rt.updater.rx.try_iter().collect();
+                        for ev in events {
+                            match ev {
+                                UpdateEvent::Available(info) => {
+                                    rt.updater.checking = false;
+                                    rt.updater.available = Some(info);
+                                    rt.config.last_update_check_unix = now_unix_secs();
+                                    let _ = rt.config.save_to(&rt.config_path);
+                                    let show = !rt.updater.dismissed;
+                                    rt.state.update_available = show;
+                                    rt.cascade.update_available = show;
+                                    rt.manual_update_check = false;
+                                    rt.invalidate();
+                                    rt.sync_settings_popups();
+                                }
+                                UpdateEvent::UpToDate => {
+                                    rt.updater.checking = false;
+                                    rt.updater.available = None;
+                                    rt.state.update_available = false;
+                                    rt.cascade.update_available = false;
+                                    rt.config.last_update_check_unix = now_unix_secs();
+                                    let _ = rt.config.save_to(&rt.config_path);
+                                    if rt.manual_update_check {
+                                        rt.show_toast(
+                                            rt.strings.settings_update_uptodate.to_string(),
+                                            2200,
+                                        );
+                                    }
+                                    rt.manual_update_check = false;
+                                    rt.invalidate();
+                                    rt.sync_settings_popups();
+                                }
+                                UpdateEvent::DownloadProgress(pct) => {
+                                    rt.updater.download_pct = pct;
+                                    rt.sync_settings_popups();
+                                }
+                                UpdateEvent::ReadyToInstall(path) => {
+                                    rt.updater.downloading = false;
+                                    rt.updater.download_pct = 100;
+                                    ready_path = Some(path);
+                                    rt.sync_settings_popups();
+                                }
+                                UpdateEvent::Error(msg) => {
+                                    rt.updater.checking = false;
+                                    rt.updater.downloading = false;
+                                    rt.updater.last_error = Some(msg.clone());
+                                    if rt.manual_update_check {
+                                        rt.show_toast(
+                                            format!("{}: {msg}", rt.strings.settings_update_error),
+                                            3000,
+                                        );
+                                    }
+                                    rt.manual_update_check = false;
+                                    rt.sync_settings_popups();
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some(path) = ready_path {
+                let launch_res = launch_installer_update(hwnd, &path);
+                RUNTIME.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(rt) = guard.as_mut() {
+                            match launch_res {
+                                Ok(()) => rt.perform_full_exit(),
+                                Err(msg) => {
+                                    rt.updater.last_error = Some(msg);
+                                    rt.sync_settings_popups();
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             if wparam.0 as i32 == shell_win32::GLOBAL_HOTKEY_ID {
                 RUNTIME.with(|cell| {
@@ -3401,22 +3720,30 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                             if vk == VK_ESCAPE.0 {
                                 rt.cascade.editing_hex = None;
                                 rt.cascade.hex_buf.clear();
+                                rt.cascade.hex_select_all = false;
                                 rt.suppress_next_char = true;
                                 rt.sync_settings_popups();
                             } else if vk == VK_RETURN.0 {
                                 rt.commit_hex_edit();
                                 rt.suppress_next_char = true;
                             } else if vk == VK_BACK.0 {
-                                rt.cascade.hex_buf.pop();
+                                if rt.cascade.hex_select_all {
+                                    rt.cascade.hex_buf.clear();
+                                    rt.cascade.hex_select_all = false;
+                                } else {
+                                    rt.cascade.hex_buf.pop();
+                                }
                                 rt.suppress_next_char = true;
                                 rt.sync_settings_popups();
                             } else if ctrl && vk == b'V' as u16 {
                                 if let Some(clip) = shell_win32::get_clipboard_text(hwnd) {
                                     let trimmed = clip.trim().chars().take(7).collect::<String>();
                                     rt.cascade.hex_buf = trimmed;
+                                    rt.cascade.hex_select_all = false;
                                     if let Some(norm) = parse_user_hex(&rt.cascade.hex_buf) {
                                         if let Some(tgt) = rt.cascade.editing_hex {
-                                            rt.config.set_custom_color(tgt, norm);
+                                            rt.config.set_custom_color(tgt, norm.clone());
+                                            rt.cascade.sync_single_picker_hsv(tgt, &norm);
                                             rt.apply_theme_refresh();
                                         }
                                     } else {
@@ -3472,24 +3799,78 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                             }
                             return;
                         }
-                        if rt.cascade.main_open
-                            && rt.state.capturing_hotkey.is_none()
-                            && vk == VK_ESCAPE.0
-                        {
-                            handled = true;
-                            rt.suppress_next_char = true;
-                            if (rt.cascade.presets_open && rt.cascade.presets_target_alpha > 0.5)
-                                || (rt.cascade.picker_open && rt.cascade.picker_target_alpha > 0.5)
-                            {
-                                rt.cascade.presets_target_alpha = 0.0;
-                                rt.cascade.picker_target_alpha = 0.0;
-                                rt.start_anim_timer();
-                                rt.sync_settings_popups();
-                            } else {
-                                rt.close_settings_cascade();
-                                rt.invalidate();
+                        if rt.cascade.main_open && rt.state.capturing_hotkey.is_none() {
+                            if vk == VK_ESCAPE.0 {
+                                handled = true;
+                                rt.suppress_next_char = true;
+                                if rt.cascade.presets_open && rt.cascade.presets_target_alpha > 0.5
+                                {
+                                    let restored =
+                                        rt.cascade.cancel_presets_preview(&mut rt.config);
+                                    rt.start_anim_timer();
+                                    if restored {
+                                        rt.apply_theme_refresh();
+                                    } else {
+                                        rt.sync_settings_popups();
+                                    }
+                                } else if rt.cascade.picker_open
+                                    && rt.cascade.picker_target_alpha > 0.5
+                                {
+                                    rt.cascade.picker_target_alpha = 0.0;
+                                    rt.start_anim_timer();
+                                    rt.sync_settings_popups();
+                                } else {
+                                    rt.close_settings_cascade();
+                                    rt.invalidate();
+                                }
+                                return;
                             }
-                            return;
+                            if rt.cascade.presets_open
+                                && rt.cascade.presets_target_alpha > 0.5
+                                && matches!(vk, x if x == VK_UP.0 || x == VK_DOWN.0 || x == VK_RETURN.0)
+                            {
+                                handled = true;
+                                rt.suppress_next_char = true;
+                                let total = rt.settings_win.last_visible_presets.len();
+                                if total > 0 {
+                                    if vk == VK_RETURN.0 {
+                                        if let Some(idx) = rt.cascade.presets_highlight {
+                                            rt.commit_preset_at(idx);
+                                        }
+                                    } else {
+                                        let cur = rt.cascade.presets_highlight;
+                                        let next = if vk == VK_DOWN.0 {
+                                            match cur {
+                                                Some(i) => (i + 1).min(total - 1),
+                                                None => 0,
+                                            }
+                                        } else {
+                                            match cur {
+                                                Some(i) => i.saturating_sub(1),
+                                                None => total - 1,
+                                            }
+                                        };
+                                        if next < rt.cascade.presets_scroll {
+                                            rt.cascade.presets_scroll = next;
+                                        } else if next
+                                            >= rt.cascade.presets_scroll + PRESETS_MAX_VISIBLE
+                                        {
+                                            rt.cascade.presets_scroll =
+                                                next + 1 - PRESETS_MAX_VISIBLE;
+                                        }
+                                        rt.settings_win.hover_popup = Some(PopupKind::Presets);
+                                        rt.settings_win.hover_hit = CascadeHit::PresetEntry(next);
+                                        rt.preview_preset_at(next);
+                                    }
+                                }
+                                return;
+                            }
+                            if matches!(vk, x if x == VK_UP.0 || x == VK_DOWN.0 || x == VK_RETURN.0)
+                            {
+                                handled = true;
+                                rt.suppress_next_char = true;
+                                return;
+                            }
                         }
                         if let Some(slot) = rt.state.capturing_hotkey {
                             handled = true;
@@ -3644,19 +4025,27 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                                         return;
                                     }
                                     if rt.cascade.editing_hex.is_some() {
-                                        if (ch.is_ascii_hexdigit() || ch == '#')
-                                            && rt.cascade.hex_buf.len() < 7
-                                        {
-                                            rt.cascade.hex_buf.push(ch.to_ascii_uppercase());
-                                            if let Some(norm) = parse_user_hex(&rt.cascade.hex_buf)
-                                            {
-                                                if let Some(tgt) = rt.cascade.editing_hex {
-                                                    rt.config.set_custom_color(tgt, norm);
-                                                    rt.apply_theme_refresh();
-                                                    return;
-                                                }
+                                        if ch.is_ascii_hexdigit() || ch == '#' {
+                                            if rt.cascade.hex_select_all {
+                                                rt.cascade.hex_buf.clear();
+                                                rt.cascade.hex_select_all = false;
                                             }
-                                            rt.sync_settings_popups();
+                                            if rt.cascade.hex_buf.len() < 7 {
+                                                rt.cascade.hex_buf.push(ch.to_ascii_uppercase());
+                                                if let Some(norm) =
+                                                    parse_user_hex(&rt.cascade.hex_buf)
+                                                {
+                                                    if let Some(tgt) = rt.cascade.editing_hex {
+                                                        rt.config
+                                                            .set_custom_color(tgt, norm.clone());
+                                                        rt.cascade
+                                                            .sync_single_picker_hsv(tgt, &norm);
+                                                        rt.apply_theme_refresh();
+                                                        return;
+                                                    }
+                                                }
+                                                rt.sync_settings_popups();
+                                            }
                                         }
                                         return;
                                     }
@@ -4157,12 +4546,45 @@ unsafe fn settings_popup_wndproc_inner(
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
             RUNTIME.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
                         if let Some(kind) = rt.settings_win.kind_of_hwnd(hwnd) {
                             let s = rt.scale();
                             rt.handle_popup_move(kind, loword_i16(lparam) / s, hiword_i16(lparam) / s);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        if !rt.dragging_popup_sv && !rt.dragging_popup_hue {
+                            let kind = rt.settings_win.kind_of_hwnd(hwnd);
+                            if rt.settings_win.hover_popup == kind {
+                                rt.settings_win.hover_popup = None;
+                                rt.settings_win.hover_hit = CascadeHit::None;
+                            }
+                            if kind == Some(PopupKind::Sub) && rt.cascade.save_hovered {
+                                rt.cascade.save_hovered = false;
+                                rt.start_anim_timer();
+                            }
+                            if kind == Some(PopupKind::Presets)
+                                && rt.cascade.trash_hold.take().is_some()
+                            {
+                                let _ = KillTimer(rt.hwnd, TRASH_HOLD_TIMER_ID);
+                            }
+                            rt.sync_settings_popups();
                         }
                     }
                 }
@@ -4191,11 +4613,23 @@ unsafe fn settings_popup_wndproc_inner(
             RUNTIME.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
+                        let had_pressed = rt.settings_win.pressed_hit != CascadeHit::None;
+                        rt.settings_win.pressed_hit = CascadeHit::None;
+                        let had_hold = rt.cascade.trash_hold.take().is_some();
+                        if had_hold {
+                            let _ = KillTimer(rt.hwnd, TRASH_HOLD_TIMER_ID);
+                        }
                         if rt.dragging_popup_sv || rt.dragging_popup_hue {
                             rt.dragging_popup_sv = false;
                             rt.dragging_popup_hue = false;
+                            rt.cascade.picker_drag_cooldown_until = Some(
+                                Instant::now() + Duration::from_millis(PICKER_DRAG_COOLDOWN_MS),
+                            );
                             let _ = ReleaseCapture();
                             let _ = rt.config.save_to(&rt.config_path);
+                        }
+                        if had_pressed || had_hold {
+                            rt.sync_settings_popups();
                         }
                     }
                 }
@@ -4385,6 +4819,7 @@ fn main() -> windows::core::Result<()> {
 
         let pipe = PipeClient::start(hwnd_raw);
         let quicklook = QuickLookClient::new(hwnd_raw);
+        let updater = UpdaterHandle::new(hwnd_raw);
         let app_loader = AppCatalogLoader::start(hwnd_raw);
         let folder_loader = FolderTreeLoader::new(hwnd_raw);
         let meta = MetadataCache::new(hwnd_raw);
@@ -4458,6 +4893,8 @@ fn main() -> windows::core::Result<()> {
             renderer,
             pipe,
             quicklook,
+            updater,
+            manual_update_check: false,
             app_loader,
             folder_loader,
             tree_req_id: 0,
@@ -4478,6 +4915,13 @@ fn main() -> windows::core::Result<()> {
             rt.apply_action(UiAction::HideWindow);
         } else {
             rt.apply_action(UiAction::ShowMainWindow);
+        }
+
+        if rt.config.auto_check_updates
+            && now_unix_secs().saturating_sub(rt.config.last_update_check_unix)
+                >= UPDATE_CHECK_INTERVAL_SECS
+        {
+            rt.updater.spawn_check();
         }
 
         RUNTIME.with(|cell| *cell.borrow_mut() = Some(rt));

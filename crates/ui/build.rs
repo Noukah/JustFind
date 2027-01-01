@@ -23,6 +23,7 @@ const ICONS: &[(&str, &str)] = &[
     ("trash", "trash.svg"),
     ("checkmark", "checkmark.svg"),
     ("return_back", "return-down-back.svg"),
+    ("news", "ic_fluent_news_24_filled.svg"),
 ];
 
 fn sanitize_svg(raw: &str) -> String {

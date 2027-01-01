@@ -879,19 +879,68 @@ fn settings_cascade_safe_triangle_hex_and_custom_themes() {
     assert!((s1 - 1.0).abs() < 0.001 && (a1 - 1.0).abs() < 0.001);
 
     // 4. Cascade state transitions: main spring -> category fade -> level-2 presets/picker mutual exclusion
+    let mut cfg_for_cs = AppConfig::default();
     let mut cs = SettingsCascadeState::default();
     cs.open_main();
     assert!(cs.main_open);
     cs.select_category(SettingsCategory::Themes, true);
     assert_eq!(cs.active_category, Some(SettingsCategory::Themes));
-    cs.toggle_presets();
+    cs.toggle_presets(&cfg_for_cs);
     assert!(cs.presets_open && cs.presets_target_alpha > 0.9);
-    cs.toggle_picker(desktop_search_ui::config::ColorTokenTarget::Accent);
+    assert!(cs.hover_locked_by_level2());
+    cs.toggle_picker(desktop_search_ui::config::ColorTokenTarget::Accent, &cfg_for_cs);
     assert!(cs.picker_open && cs.presets_target_alpha == 0.0);
     for _ in 0..30 {
         cs.tick(16.0);
     }
     assert!(!cs.presets_open && cs.picker_open && (cs.picker_alpha - 1.0).abs() < 0.01);
+
+    // Dynamic `Update ●` category slot strictly between Shortcuts and More
+    assert_eq!(
+        SettingsCategory::visible_categories(false),
+        &[
+            SettingsCategory::Themes,
+            SettingsCategory::Language,
+            SettingsCategory::Shortcuts,
+            SettingsCategory::More,
+        ]
+    );
+    assert_eq!(
+        SettingsCategory::visible_categories(true),
+        &[
+            SettingsCategory::Themes,
+            SettingsCategory::Language,
+            SettingsCategory::Shortcuts,
+            SettingsCategory::Update,
+            SettingsCategory::More,
+        ]
+    );
+
+    // Persistent HSV keeps hue when dragging to pure white or black (no snap-to-red bug)
+    cs.sync_single_picker_hsv(desktop_search_ui::config::ColorTokenTarget::Accent, "#3B82F6");
+    let orig_hue = cs.picker_hsv[0].0;
+    cs.sync_single_picker_hsv(desktop_search_ui::config::ColorTokenTarget::Accent, "#FFFFFF");
+    assert!((cs.picker_hsv[0].0 - orig_hue).abs() < 0.5);
+    cs.sync_single_picker_hsv(desktop_search_ui::config::ColorTokenTarget::Accent, "#000000");
+    assert!((cs.picker_hsv[0].0 - orig_hue).abs() < 0.5);
+
+    // ThemeSnapshot rollback restores prior palette with zero disk writes
+    let orig_accent = cfg_for_cs.custom_accent.clone();
+    cs.toggle_presets(&cfg_for_cs);
+    cfg_for_cs.set_custom_color(desktop_search_ui::config::ColorTokenTarget::Accent, "#FF00AA".into());
+    assert!(cs.cancel_presets_preview(&mut cfg_for_cs));
+    assert_eq!(cfg_for_cs.custom_accent, orig_accent);
+
+    // Hold-to-delete progress starts at 0 and reaches 1 after HOLD_DELETE_MS
+    let started = Instant::now();
+    cs.trash_hold = Some((0, "Test".into(), started));
+    assert!(cs.trash_hold_progress(0, started) < 0.05);
+    assert_eq!(cs.trash_hold_progress(1, started), 0.0);
+    assert_eq!(
+        cs.trash_hold_progress(0, started + std::time::Duration::from_millis(1700)),
+        1.0
+    );
+    cs.trash_hold = None;
 
     // Expanding label smoothly interpolates weights [Dark, Light, System]
     cs.snap_mode_index(0);
@@ -920,6 +969,74 @@ fn settings_cascade_safe_triangle_hex_and_custom_themes() {
     assert!(cfg.sync_system_theme(false));
     assert!(!cfg.is_dark());
     assert!(!cfg.sync_system_theme(false));
+}
+
+#[test]
+fn polarity_theme_memory_dirty_save_and_updater_helpers() {
+    use desktop_search_ui::config::{contrast_text_for, ColorTokenTarget, ThemeMode};
+    use desktop_search_ui::settings_cascade::has_unsaved_theme_changes;
+    use desktop_search_ui::themes::load_theme_catalog;
+    use desktop_search_ui::updater::{
+        is_allowed_update_host, is_newer_version, parse_release_json, parse_version_tuple,
+        sha256_hex,
+    };
+
+    let catalog = load_theme_catalog();
+
+    // 1. Default palette has no unsaved changes; modifying a color enables save
+    let mut cfg = AppConfig::default();
+    assert!(cfg.is_default_palette());
+    assert!(!has_unsaved_theme_changes(&cfg, &catalog));
+    cfg.set_custom_color(ColorTokenTarget::Accent, "#9333EA".into());
+    assert!(has_unsaved_theme_changes(&cfg, &catalog));
+    assert!(cfg.save_custom_theme("Púrpura Custom"));
+    assert!(!has_unsaved_theme_changes(&cfg, &catalog));
+
+    // 2. Switching Dark -> Light -> Dark remembers custom dark AND light palettes
+    cfg.apply_theme_mode(ThemeMode::Light, false);
+    assert!(!cfg.is_dark());
+    cfg.set_custom_color(ColorTokenTarget::Accent, "#0EA5E9".into());
+    cfg.apply_theme_mode(ThemeMode::Dark, true);
+    assert!(cfg.is_dark());
+    assert_eq!(cfg.custom_accent, "#9333EA");
+    cfg.apply_theme_mode(ThemeMode::Light, false);
+    assert!(!cfg.is_dark());
+    assert_eq!(cfg.custom_accent, "#0EA5E9");
+
+    // 3. Contrast helper returns dark ink on bright yellow, white ink on deep navy
+    assert_eq!(contrast_text_for("#EEFF34"), "#18181B");
+    assert_eq!(contrast_text_for("#1E3A8A"), "#FFFFFF");
+
+    // 4. Updater version parsing, allowlist, JSON extraction & BCrypt SHA-256
+    assert_eq!(parse_version_tuple("v0.2.1"), Some((0, 2, 1)));
+    assert_eq!(parse_version_tuple("1.0.0-beta.1"), Some((1, 0, 0)));
+    assert!(is_newer_version("v0.2.0", "0.1.9"));
+    assert!(!is_newer_version("v0.1.9", "0.1.9"));
+    assert!(!is_newer_version("v0.1.8", "0.1.9"));
+
+    assert!(is_allowed_update_host("api.github.com"));
+    assert!(is_allowed_update_host("objects.githubusercontent.com"));
+    assert!(!is_allowed_update_host("evil.example.com"));
+
+    let sample_json = r####"{
+        "tag_name": "v0.2.0",
+        "body": "### Novedades\n- Mejoras UX en cascada\n- Auto-updater nativo\n",
+        "assets": [
+            { "browser_download_url": "https://github.com/Noukah/JustFind/releases/download/v0.2.0/FileSearch-Setup.exe" },
+            { "browser_download_url": "https://github.com/Noukah/JustFind/releases/download/v0.2.0/FileSearch-Setup.exe.sha256" }
+        ]
+    }"####;
+    let info = parse_release_json(sample_json).expect("valid release JSON");
+    assert_eq!(info.version, "0.2.0");
+    assert!(info.setup_url.ends_with("FileSearch-Setup.exe"));
+    assert!(info.sha256_url.as_deref().unwrap().ends_with(".sha256"));
+    assert!(info.notes.contains("Mejoras UX"));
+
+    // Standard SHA-256 vector for "abc"
+    assert_eq!(
+        sha256_hex(b"abc").unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
 }
 
 #[test]

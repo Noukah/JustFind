@@ -19,6 +19,17 @@ pub struct CustomTheme {
     pub accent: String,
 }
 
+/// Remembers the user's last active theme/palette independently for dark & light modes
+/// so switching `Dark <-> Light <-> System` never resets customized colors.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedThemeRef {
+    pub name: Option<String>,
+    pub bg: String,
+    pub fg: String,
+    pub accent: String,
+    pub is_custom: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemePreset {
     /// Industry-standard neutral dark (`#18181B` / `#F4F4F5` / `#3B82F6`).
@@ -383,6 +394,14 @@ pub struct AppConfig {
     pub active_custom_theme: Option<String>,
     #[serde(default)]
     pub active_catalog_theme: Option<String>,
+    #[serde(default)]
+    pub last_dark_theme: Option<SavedThemeRef>,
+    #[serde(default)]
+    pub last_light_theme: Option<SavedThemeRef>,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub last_update_check_unix: u64,
     pub hotkey: HotkeyConfig,
     #[serde(default = "HotkeyConfig::default_open_main")]
     pub open_main_hotkey: HotkeyConfig,
@@ -421,6 +440,10 @@ impl Default for AppConfig {
             custom_themes: Vec::new(),
             active_custom_theme: None,
             active_catalog_theme: None,
+            last_dark_theme: None,
+            last_light_theme: None,
+            auto_check_updates: true,
+            last_update_check_unix: 0,
             hotkey: HotkeyConfig::default(),
             open_main_hotkey: HotkeyConfig::default_open_main(),
             preview_hotkey: HotkeyConfig::default_preview(),
@@ -497,6 +520,39 @@ impl AppConfig {
         Ok(())
     }
 
+    /// Records the current active palette into `last_dark_theme` or `last_light_theme`.
+    pub fn remember_current_polarity_theme(&mut self) {
+        let is_custom = self.active_custom_theme.is_some();
+        let name = self
+            .active_custom_theme
+            .clone()
+            .or_else(|| self.active_catalog_theme.clone());
+        let saved = SavedThemeRef {
+            name,
+            bg: self.custom_bg.clone(),
+            fg: self.custom_fg.clone(),
+            accent: self.custom_accent.clone(),
+            is_custom,
+        };
+        if self.is_dark() {
+            self.last_dark_theme = Some(saved);
+        } else {
+            self.last_light_theme = Some(saved);
+        }
+    }
+
+    /// Returns `true` when the active palette matches the built-in default for its polarity.
+    pub fn is_default_palette(&self) -> bool {
+        let (db, df, da) = if self.is_dark() {
+            ThemePreset::DarkUnified.palette_rgb()
+        } else {
+            ThemePreset::LightUnified.palette_rgb()
+        };
+        self.custom_bg.eq_ignore_ascii_case(db)
+            && self.custom_fg.eq_ignore_ascii_case(df)
+            && self.custom_accent.eq_ignore_ascii_case(da)
+    }
+
     pub fn apply_preset(&mut self, preset: ThemePreset) {
         self.theme_preset = preset;
         self.active_custom_theme = None;
@@ -518,9 +574,12 @@ impl AppConfig {
                 };
             }
         }
+        self.remember_current_polarity_theme();
     }
 
     pub fn apply_theme_mode(&mut self, mode: ThemeMode, system_is_dark: bool) {
+        // Save the outgoing polarity palette before switching!
+        self.remember_current_polarity_theme();
         self.theme_mode = mode;
         let want_dark = match mode {
             ThemeMode::Dark => true,
@@ -528,19 +587,45 @@ impl AppConfig {
             ThemeMode::System => system_is_dark,
         };
         if self.is_dark() != want_dark {
-            let preset = if want_dark {
-                ThemePreset::DarkUnified
+            let remembered = if want_dark {
+                self.last_dark_theme.clone()
             } else {
-                ThemePreset::LightUnified
+                self.last_light_theme.clone()
             };
-            self.active_custom_theme = None;
-            self.active_catalog_theme = None;
-            self.theme_preset = preset;
-            let (bg, fg, acc) = preset.palette_rgb();
-            self.custom_bg = bg.to_string();
-            self.custom_fg = fg.to_string();
-            self.custom_accent = acc.to_string();
-            self.theme_tokens = derive_theme_tokens(bg, fg, acc);
+            if let Some(saved) = remembered {
+                self.custom_bg = saved.bg;
+                self.custom_fg = saved.fg;
+                self.custom_accent = saved.accent;
+                if saved.is_custom {
+                    self.active_custom_theme = saved.name;
+                    self.active_catalog_theme = None;
+                    self.theme_preset = ThemePreset::Custom;
+                } else {
+                    self.active_custom_theme = None;
+                    self.active_catalog_theme = saved.name;
+                    self.theme_preset = if want_dark {
+                        ThemePreset::DarkUnified
+                    } else {
+                        ThemePreset::LightUnified
+                    };
+                }
+                self.theme_tokens =
+                    derive_theme_tokens(&self.custom_bg, &self.custom_fg, &self.custom_accent);
+            } else {
+                let preset = if want_dark {
+                    ThemePreset::DarkUnified
+                } else {
+                    ThemePreset::LightUnified
+                };
+                self.active_custom_theme = None;
+                self.active_catalog_theme = None;
+                self.theme_preset = preset;
+                let (bg, fg, acc) = preset.palette_rgb();
+                self.custom_bg = bg.to_string();
+                self.custom_fg = fg.to_string();
+                self.custom_accent = acc.to_string();
+                self.theme_tokens = derive_theme_tokens(bg, fg, acc);
+            }
         }
     }
 
@@ -579,6 +664,7 @@ impl AppConfig {
         self.theme_preset = ThemePreset::Custom;
         self.active_custom_theme = Some(clean);
         self.active_catalog_theme = None;
+        self.remember_current_polarity_theme();
         true
     }
 
@@ -620,6 +706,7 @@ impl AppConfig {
                 ThemeMode::Light
             };
         }
+        self.remember_current_polarity_theme();
         true
     }
 
@@ -638,6 +725,7 @@ impl AppConfig {
                 ThemeMode::Light
             };
         }
+        self.remember_current_polarity_theme();
     }
 
     pub fn active_preset_label(&self, is_es: bool) -> String {
@@ -702,6 +790,7 @@ impl AppConfig {
         self.active_catalog_theme = None;
         self.theme_tokens =
             derive_theme_tokens(&self.custom_bg, &self.custom_fg, &self.custom_accent);
+        self.remember_current_polarity_theme();
     }
 
     pub fn get_custom_color(&self, target: ColorTokenTarget) -> &str {
@@ -789,6 +878,16 @@ pub fn luminance(r: f32, g: f32, b: f32) -> f32 {
 pub fn is_hex_dark(hex: &str) -> bool {
     let (r, g, b, _) = parse_hex_rgba(hex);
     luminance(r, g, b) < 0.5
+}
+
+/// Picks a high-contrast foreground color (`#18181B` or `#FFFFFF`) for filled accent buttons.
+pub fn contrast_text_for(hex: &str) -> &'static str {
+    let (r, g, b, _) = parse_hex_rgba(hex);
+    if luminance(r, g, b) > 0.52 {
+        "#18181B"
+    } else {
+        "#FFFFFF"
+    }
 }
 
 pub fn format_rgb_hex(r: f32, g: f32, b: f32) -> String {

@@ -1,28 +1,37 @@
 use crate::color_picker::ColorPickerCache;
 use crate::icons::IconSet;
+use desktop_search_ui::updater::{UpdateInfo, CURRENT_VERSION};
 use desktop_search_ui::config::{
-    hex_to_hsv, hsv_to_hex, parse_hex_rgba, AppConfig, ColorTokenTarget, LanguagePref, ThemeMode,
+    contrast_text_for, hsv_to_hex, parse_hex_rgba, AppConfig, ColorTokenTarget, LanguagePref,
+    ThemeMode,
 };
 use desktop_search_ui::i18n::Strings;
-use desktop_search_ui::settings_cascade::{SettingsCascadeState, SettingsCategory};
+use desktop_search_ui::settings_cascade::{
+    color_target_idx, has_unsaved_theme_changes, SettingsCascadeState, SettingsCategory,
+};
 use desktop_search_ui::state::{AppState, HotkeySlot};
 use desktop_search_ui::themes::{filter_themes_for_polarity, ThemeEntry, ThemeSource};
+use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
+    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_REGULAR,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -42,26 +51,35 @@ const POPUP_CLASS_NAME: PCWSTR = w!("JustFindSettingsPopup");
 const POPUP_GAP_DIP: f32 = 6.0;
 
 pub const MAIN_CAT_W: f32 = 186.0;
-pub const MAIN_CAT_H: f32 = 178.0;
+pub const MAIN_CAT_ROW_STEP: f32 = 42.0;
 pub const SUB_THEMES_W: f32 = 318.0;
 pub const SUB_THEMES_H: f32 = 342.0;
 pub const SUB_LANG_W: f32 = 166.0;
 pub const SUB_LANG_H: f32 = 120.0;
 pub const SUB_SHORTCUTS_W: f32 = 286.0;
-pub const SUB_SHORTCUTS_H: f32 = 164.0;
-pub const SUB_MORE_W: f32 = 264.0;
-pub const SUB_MORE_H: f32 = 240.0;
-pub const PRESETS_W: f32 = 212.0;
+pub const SUB_SHORTCUTS_H: f32 = 182.0;
+pub const SUB_UPDATE_W: f32 = 284.0;
+pub const SUB_UPDATE_H: f32 = 186.0;
+pub const SUB_MORE_W: f32 = 272.0;
+pub const SUB_MORE_H: f32 = 304.0;
+pub const PRESETS_W: f32 = 200.0;
 pub const PRESETS_ROW_H: f32 = 28.0;
-pub const PRESETS_MAX_VISIBLE: usize = 12;
+pub const PRESETS_MAX_VISIBLE: usize = 8;
 
-// Color picker canvas includes a transparent outer margin so circular handles never clip at edges.
 pub const PICKER_MARGIN: f32 = 9.0;
 pub const PICKER_CARD_W: f32 = 244.0;
 pub const PICKER_CARD_H: f32 = 192.0;
 pub const PICKER_W: f32 = PICKER_CARD_W + PICKER_MARGIN * 2.0;
 pub const PICKER_H: f32 = PICKER_CARD_H + PICKER_MARGIN * 2.0;
 const PICKER_HUE_H: f32 = 20.0;
+
+pub fn main_cat_height(update_available: bool) -> f32 {
+    if update_available {
+        178.0 + MAIN_CAT_ROW_STEP
+    } else {
+        178.0
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopupKind {
@@ -83,6 +101,8 @@ pub enum CascadeHit {
     SaveThemeBtn,
     PresetEntry(usize),
     PresetCustomDelete(usize),
+    PresetScrollMore,
+    PresetScrollUp,
     PickerSvPad,
     PickerHueBar,
     LangItem(LanguagePref),
@@ -90,11 +110,15 @@ pub enum CascadeHit {
     ShortcutOpenMain,
     ShortcutPreview,
     ShortcutAppPrefix,
+    UpdateNowBtn,
+    UpdateLaterBtn,
     MoreEntrance(bool),
     MoreRelativeDates,
     MorePreviewFollow,
     MoreStartWindows,
     MoreCloseExits,
+    MoreAutoUpdates,
+    MoreCheckUpdatesBtn,
     MoreOpenFloating,
 }
 
@@ -359,12 +383,21 @@ impl Drop for LayeredPopup {
 
 type RectTuple = (f32, f32, f32, f32);
 
+pub struct UpdateView<'a> {
+    pub info: Option<&'a UpdateInfo>,
+    pub checking: bool,
+    pub downloading: bool,
+    pub download_pct: u8,
+    pub error: Option<&'a str>,
+}
+
 pub struct SettingsWindowManager {
     d2d_factory: ID2D1Factory,
     fmt_item: IDWriteTextFormat,
     fmt_item_center: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
     fmt_small_center: IDWriteTextFormat,
+    fmt_notes: IDWriteTextFormat,
     main_popup: Option<LayeredPopup>,
     sub_popup: Option<LayeredPopup>,
     presets_popup: Option<LayeredPopup>,
@@ -374,6 +407,7 @@ pub struct SettingsWindowManager {
     pub picker_hue_rect: RectTuple,
     pub hover_popup: Option<PopupKind>,
     pub hover_hit: CascadeHit,
+    pub pressed_hit: CascadeHit,
     pub main_anchor_rect_px: RECT,
     last_swatch_rects: [RectF; 3],
     last_presets_rect: RectF,
@@ -386,7 +420,7 @@ impl SettingsWindowManager {
         let d2d_factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        let make_fmt = |size: f32, center: bool| -> windows::core::Result<IDWriteTextFormat> {
+        let make_fmt = |size: f32, center: bool, wrap: bool| -> windows::core::Result<IDWriteTextFormat> {
             unsafe {
                 let fmt = dwrite.CreateTextFormat(
                     w!("Segoe UI"),
@@ -397,30 +431,41 @@ impl SettingsWindowManager {
                     size,
                     w!("es-ES"),
                 )?;
-                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = fmt.SetWordWrapping(if wrap {
+                    DWRITE_WORD_WRAPPING_WRAP
+                } else {
+                    DWRITE_WORD_WRAPPING_NO_WRAP
+                });
+                let _ = fmt.SetParagraphAlignment(if wrap {
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+                } else {
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                });
                 let _ = fmt.SetTextAlignment(if center {
                     DWRITE_TEXT_ALIGNMENT_CENTER
                 } else {
                     DWRITE_TEXT_ALIGNMENT_LEADING
                 });
-                let trimming = DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    delimiter: 0,
-                    delimiterCount: 0,
-                };
-                if let Ok(ellipsis) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
-                    let _ = fmt.SetTrimming(&trimming, &ellipsis);
+                if !wrap {
+                    let trimming = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    };
+                    if let Ok(ellipsis) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                        let _ = fmt.SetTrimming(&trimming, &ellipsis);
+                    }
                 }
                 Ok(fmt)
             }
         };
         Ok(Self {
             d2d_factory,
-            fmt_item: make_fmt(12.5, false)?,
-            fmt_item_center: make_fmt(12.5, true)?,
-            fmt_small: make_fmt(12.0, false)?,
-            fmt_small_center: make_fmt(12.0, true)?,
+            fmt_item: make_fmt(12.5, false, false)?,
+            fmt_item_center: make_fmt(12.5, true, false)?,
+            fmt_small: make_fmt(12.0, false, false)?,
+            fmt_small_center: make_fmt(12.0, true, false)?,
+            fmt_notes: make_fmt(11.5, false, true)?,
             main_popup: None,
             sub_popup: None,
             presets_popup: None,
@@ -435,6 +480,7 @@ impl SettingsWindowManager {
             ),
             hover_popup: None,
             hover_hit: CascadeHit::None,
+            pressed_hit: CascadeHit::None,
             main_anchor_rect_px: RECT::default(),
             last_swatch_rects: [RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }; 3],
             last_presets_rect: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
@@ -519,6 +565,7 @@ impl SettingsWindowManager {
         }
         self.hover_popup = None;
         self.hover_hit = CascadeHit::None;
+        self.pressed_hit = CascadeHit::None;
     }
 
     fn work_area_for(pt: POINT) -> RECT {
@@ -551,6 +598,7 @@ impl SettingsWindowManager {
         app_state: &AppState,
         cfg: &AppConfig,
         strings: &Strings,
+        update_view: UpdateView<'_>,
     ) {
         if !cascade.main_open {
             self.hide_all();
@@ -563,12 +611,14 @@ impl SettingsWindowManager {
             y: anchor.bottom,
         });
 
-        // 0. Main category menu (SpringPop animation)
+        let main_h_dip = main_cat_height(cascade.update_available);
+
+        // 0. Main category menu (SpringPop animation, dynamic 4 <-> 5 rows for `Update ●`)
         if self.main_popup.is_none() {
             self.main_popup = LayeredPopup::new(&self.d2d_factory, wndproc, owner, dpi).ok();
         }
         let main_w_px = (MAIN_CAT_W * scale).round() as i32;
-        let main_h_px = (MAIN_CAT_H * scale).round() as i32;
+        let main_h_px = (main_h_dip * scale).round() as i32;
         let mut main_x = (anchor.right - main_w_px).max(work.left + 6);
         if main_x + main_w_px > work.right - 6 {
             main_x = work.right - main_w_px - 6;
@@ -581,7 +631,7 @@ impl SettingsWindowManager {
         let (m_scale, m_alpha) = cascade.main_frame();
         if let Some(p) = self.main_popup.as_mut() {
             p.w_dip = MAIN_CAT_W;
-            p.h_dip = MAIN_CAT_H;
+            p.h_dip = main_h_dip;
             let pad_x_dip = if (m_scale - 1.0).abs() > 0.001 { 8.0 } else { 0.0 };
             let pad_y_dip = if (m_scale - 1.0).abs() > 0.001 { 8.0 } else { 0.0 };
             let pad_x_px = (pad_x_dip * scale).round() as i32;
@@ -598,7 +648,7 @@ impl SettingsWindowManager {
                         let clear = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
                         p.dc_rt.Clear(Some(&clear));
                         let cx = MAIN_CAT_W * 0.5;
-                        let cy = MAIN_CAT_H * 0.5;
+                        let cy = main_h_dip * 0.5;
                         p.dc_rt.SetTransform(&Matrix3x2 {
                             M11: m_scale,
                             M12: 0.0,
@@ -617,6 +667,8 @@ impl SettingsWindowManager {
                         p,
                         cfg,
                         strings,
+                        main_h_dip,
+                        cascade.update_available,
                         cascade.active_category,
                         hover,
                         &self.fmt_item,
@@ -630,7 +682,7 @@ impl SettingsWindowManager {
             }
         }
 
-        // 1. Level-1 submenu (fade in/out, opens RIGHT of main menu; flips left if clipped)
+        // 1. Level-1 submenu
         let Some(cat) = cascade.active_category else {
             if let Some(p) = self.sub_popup.as_mut() {
                 p.hide();
@@ -650,6 +702,7 @@ impl SettingsWindowManager {
             SettingsCategory::Themes => (SUB_THEMES_W, SUB_THEMES_H),
             SettingsCategory::Language => (SUB_LANG_W, SUB_LANG_H),
             SettingsCategory::Shortcuts => (SUB_SHORTCUTS_W, SUB_SHORTCUTS_H),
+            SettingsCategory::Update => (SUB_UPDATE_W, SUB_UPDATE_H),
             SettingsCategory::More => (SUB_MORE_W, SUB_MORE_H),
         };
         let sub_w_px = (sub_w * scale).round() as i32;
@@ -666,6 +719,15 @@ impl SettingsWindowManager {
         if sub_y + sub_h_px > work.bottom - 6 {
             sub_y = (work.bottom - sub_h_px - 6).max(work.top + 6);
         }
+
+        let is_es = strings.info_folder == "Carpeta";
+        self.last_visible_presets = filter_themes_for_polarity(
+            &self.theme_catalog,
+            &cfg.custom_themes,
+            cfg.is_dark(),
+            is_es,
+        );
+        let save_dirty = has_unsaved_theme_changes(cfg, &self.theme_catalog);
 
         let mut swatch_rects = self.last_swatch_rects;
         let mut presets_rect = self.last_presets_rect;
@@ -694,7 +756,9 @@ impl SettingsWindowManager {
                                 cfg,
                                 strings,
                                 cascade,
+                                save_dirty,
                                 hover,
+                                &self.pressed_hit,
                                 &self.fmt_item,
                                 &self.fmt_item_center,
                                 &self.fmt_small,
@@ -711,9 +775,23 @@ impl SettingsWindowManager {
                                 app_state,
                                 cfg,
                                 strings,
+                                cascade,
                                 hover,
                                 &self.fmt_item,
                                 &self.fmt_small_center,
+                            );
+                        }
+                        SettingsCategory::Update => {
+                            draw_update_panel(
+                                p,
+                                cfg,
+                                strings,
+                                &update_view,
+                                hover,
+                                &self.pressed_hit,
+                                &self.fmt_item,
+                                &self.fmt_small_center,
+                                &self.fmt_notes,
                             );
                         }
                         SettingsCategory::More => {
@@ -721,7 +799,9 @@ impl SettingsWindowManager {
                                 p,
                                 cfg,
                                 strings,
+                                &update_view,
                                 hover,
+                                &self.pressed_hit,
                                 &self.fmt_item,
                                 &self.fmt_small,
                                 &self.fmt_small_center,
@@ -738,33 +818,29 @@ impl SettingsWindowManager {
         self.last_swatch_rects = swatch_rects;
         self.last_presets_rect = presets_rect;
 
-        // 2. Level-2 Presets dropdown (filtered strictly by polarity dark/light, no color dots, checkmark on active)
-        let is_es = strings.info_folder == "Carpeta";
-        self.last_visible_presets = filter_themes_for_polarity(
-            &self.theme_catalog,
-            &cfg.custom_themes,
-            cfg.is_dark(),
-            is_es,
-        );
+        // 2. Level-2 Presets dropdown anchored VERTICALLY BELOW the Presets pill (flips above if clipped)
         if cascade.presets_open && cat == SettingsCategory::Themes {
             if self.presets_popup.is_none() {
                 self.presets_popup = LayeredPopup::new(&self.d2d_factory, wndproc, owner, dpi).ok();
             }
             let total_rows = self.last_visible_presets.len();
+            let has_overflow = total_rows > PRESETS_MAX_VISIBLE;
             let vis_rows = total_rows.clamp(1, PRESETS_MAX_VISIBLE);
-            let list_h = 12.0 + vis_rows as f32 * PRESETS_ROW_H;
+            let arrow_pad = if has_overflow { 18.0 } else { 0.0 };
+            let list_h = 12.0 + vis_rows as f32 * PRESETS_ROW_H + arrow_pad;
             let lw_px = (PRESETS_W * scale).round() as i32;
             let lh_px = (list_h * scale).round() as i32;
-            let pref_x = sub_x + sub_w_px + gap_px;
-            let lx = if pref_x + lw_px <= work.right - 6 {
-                pref_x
+            // Right-aligned directly under the Presets pill (never opens as a 3rd column!)
+            let pill_right_px = sub_x + ((presets_rect.x + presets_rect.w) * scale).round() as i32;
+            let lx = (pill_right_px - lw_px)
+                .max(work.left + 6)
+                .min(work.right - lw_px - 6);
+            let below_y = sub_y + ((presets_rect.y + presets_rect.h + 4.0) * scale).round() as i32;
+            let ly = if below_y + lh_px <= work.bottom - 6 {
+                below_y
             } else {
-                (sub_x - gap_px - lw_px).max(work.left + 6)
+                (sub_y + ((presets_rect.y - 4.0) * scale).round() as i32 - lh_px).max(work.top + 6)
             };
-            let mut ly = sub_y + (presets_rect.y * scale).round() as i32;
-            if ly + lh_px > work.bottom - 6 {
-                ly = (work.bottom - lh_px - 6).max(work.top + 6);
-            }
             if let Some(p) = self.presets_popup.as_mut() {
                 p.w_dip = PRESETS_W;
                 p.h_dip = list_h;
@@ -787,11 +863,12 @@ impl SettingsWindowManager {
                             p,
                             cfg,
                             is_es,
+                            cascade,
                             &self.last_visible_presets,
-                            cascade.presets_scroll,
                             list_h,
                             hover,
                             &self.fmt_item,
+                            &self.fmt_small_center,
                         );
                         unsafe {
                             let _ = p.dc_rt.EndDraw(None, None);
@@ -804,29 +881,47 @@ impl SettingsWindowManager {
             p.hide();
         }
 
-        // 3. Level-2 Color Picker popup (snug rounded frame + unclipped circular handles matching reference)
+        // 3. Level-2 Color Picker popup (smart placement: RIGHT of Temas -> BELOW row -> LEFT of main menu; NEVER over main menu!)
         if cascade.picker_open && cat == SettingsCategory::Themes {
             if self.picker_popup.is_none() {
                 self.picker_popup = LayeredPopup::new(&self.d2d_factory, wndproc, owner, dpi).ok();
             }
             let pw_px = (PICKER_W * scale).round() as i32;
             let ph_px = (PICKER_H * scale).round() as i32;
+            let card_w_px = (PICKER_CARD_W * scale).round() as i32;
+            let card_h_px = (PICKER_CARD_H * scale).round() as i32;
             let margin_px = (PICKER_MARGIN * scale).round() as i32;
-            let pref_x = sub_x + sub_w_px + gap_px;
-            let px = if pref_x + (PICKER_CARD_W * scale).round() as i32 <= work.right - 6 {
-                pref_x
+            let sw_idx = color_target_idx(cascade.picker_target);
+            let row_rect = swatch_rects[sw_idx];
+
+            let pref_right_x = sub_x + sub_w_px + gap_px;
+            let (px, py) = if pref_right_x + card_w_px <= work.right - 6 {
+                let mut y = sub_y + (row_rect.y * scale).round() as i32;
+                if y + card_h_px > work.bottom - 6 {
+                    y = (work.bottom - card_h_px - 6).max(work.top + 6);
+                }
+                (pref_right_x, y)
             } else {
-                (sub_x - gap_px - (PICKER_CARD_W * scale).round() as i32).max(work.left + 6)
+                // Anchor directly BELOW (or above) the active color row inside Temas, avoiding main_popup completely!
+                let pill_right = sub_x + ((row_rect.x + row_rect.w) * scale).round() as i32;
+                let bx = (pill_right - card_w_px)
+                    .max(work.left + 6)
+                    .min(work.right - card_w_px - 6);
+                let below = sub_y + ((row_rect.y + row_rect.h + 6.0) * scale).round() as i32;
+                let by = if below + card_h_px <= work.bottom - 6 {
+                    below
+                } else {
+                    (sub_y + ((row_rect.y - 6.0) * scale).round() as i32 - card_h_px)
+                        .max(work.top + 6)
+                };
+                // Only fall back left of main menu if vertical anchor still hits nothing else cleanly
+                if by + card_h_px <= work.bottom - 6 {
+                    (bx, by)
+                } else {
+                    ((main_x - gap_px - card_w_px).max(work.left + 6), by)
+                }
             };
-            let sw_idx = match cascade.picker_target {
-                ColorTokenTarget::Accent => 0,
-                ColorTokenTarget::Foreground => 1,
-                ColorTokenTarget::Background => 2,
-            };
-            let mut py = sub_y + (swatch_rects[sw_idx].y * scale).round() as i32;
-            if py + (PICKER_CARD_H * scale).round() as i32 > work.bottom - 6 {
-                py = (work.bottom - (PICKER_CARD_H * scale).round() as i32 - 6).max(work.top + 6);
-            }
+
             if let Some(p) = self.picker_popup.as_mut() {
                 p.w_dip = PICKER_W;
                 p.h_dip = PICKER_H;
@@ -843,6 +938,7 @@ impl SettingsWindowManager {
                         let (sv, hue) = draw_picker_panel(
                             p,
                             cfg,
+                            cascade,
                             cascade.picker_target,
                             &mut self.picker_cache,
                         );
@@ -914,10 +1010,60 @@ fn draw_bmp(rt: &ID2D1DCRenderTarget, bmp: &ID2D1Bitmap, r: RectF, opacity: f32)
     }
 }
 
+fn draw_progress_arc(
+    factory: &ID2D1Factory,
+    rt: &ID2D1DCRenderTarget,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    frac: f32,
+    br: &ID2D1SolidColorBrush,
+) {
+    let f = frac.clamp(0.0, 1.0);
+    if f <= 0.01 {
+        return;
+    }
+    if f >= 0.995 {
+        stroke_rr(
+            rt,
+            RectF { x: cx - radius, y: cy - radius, w: radius * 2.0, h: radius * 2.0 },
+            radius,
+            br,
+            2.0,
+        );
+        return;
+    }
+    let start_ang = -std::f32::consts::FRAC_PI_2;
+    let end_ang = start_ang + f * std::f32::consts::TAU;
+    let sx = cx + radius * start_ang.cos();
+    let sy = cy + radius * start_ang.sin();
+    let ex = cx + radius * end_ang.cos();
+    let ey = cy + radius * end_ang.sin();
+    unsafe {
+        let Ok(geo) = factory.CreatePathGeometry() else { return };
+        let Ok(sink) = geo.Open() else { return };
+        sink.BeginFigure(D2D_POINT_2F { x: sx, y: sy }, D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddArc(&D2D1_ARC_SEGMENT {
+            point: D2D_POINT_2F { x: ex, y: ey },
+            size: D2D_SIZE_F { width: radius, height: radius },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: if f > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+        });
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        if sink.Close().is_ok() {
+            rt.DrawGeometry(&geo, br, 2.0, None);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_main_categories(
     p: &mut LayeredPopup,
     cfg: &AppConfig,
     s: &Strings,
+    card_h: f32,
+    update_available: bool,
     active: Option<SettingsCategory>,
     hover: &CascadeHit,
     fmt_item: &IDWriteTextFormat,
@@ -929,19 +1075,21 @@ fn draw_main_categories(
     let Ok(b_div) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.divider, 1.0), None) }) else { return };
     let Ok(b_sel) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.bg_row_selected, 1.0), None) }) else { return };
     let Ok(b_txt) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.text_primary, 1.0), None) }) else { return };
+    let Ok(b_red) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f("#EF4444", 1.0), None) }) else { return };
 
-    let card = RectF { x: 0.75, y: 0.75, w: MAIN_CAT_W - 1.5, h: MAIN_CAT_H - 1.5 };
+    let card = RectF { x: 0.75, y: 0.75, w: MAIN_CAT_W - 1.5, h: card_h - 1.5 };
     fill_rr(&p.dc_rt, card, 14.0, &b_bg);
     stroke_rr(&p.dc_rt, card, 14.0, &b_div, 1.0);
 
-    let items = [
-        (SettingsCategory::Themes, s.settings_cat_themes, p.icons.palette(dark)),
-        (SettingsCategory::Language, s.settings_cat_language, p.icons.globe(dark)),
-        (SettingsCategory::Shortcuts, s.settings_cat_shortcuts, p.icons.shortcuts(dark)),
-        (SettingsCategory::More, s.settings_cat_more, p.icons.plus(dark)),
-    ];
     let mut y = 8.0;
-    for (cat, label, icon) in items {
+    for &cat in SettingsCategory::visible_categories(update_available) {
+        let (label, icon) = match cat {
+            SettingsCategory::Themes => (s.settings_cat_themes, p.icons.palette(dark)),
+            SettingsCategory::Language => (s.settings_cat_language, p.icons.globe(dark)),
+            SettingsCategory::Shortcuts => (s.settings_cat_shortcuts, p.icons.shortcuts(dark)),
+            SettingsCategory::Update => (s.settings_cat_update, p.icons.news(dark)),
+            SettingsCategory::More => (s.settings_cat_more, p.icons.plus(dark)),
+        };
         let rr = RectF { x: 7.0, y, w: MAIN_CAT_W - 14.0, h: 36.0 };
         let is_active = active == Some(cat);
         let is_hov = *hover == CascadeHit::Category(cat);
@@ -956,14 +1104,24 @@ fn draw_main_categories(
             RectF { x: rr.x + 39.0, y: rr.y, w: rr.w - 66.0, h: rr.h },
             &b_txt,
         );
-        draw_bmp(
-            &p.dc_rt,
-            p.icons.arrow_right(dark),
-            RectF { x: rr.x + rr.w - 26.0, y: rr.y + 10.0, w: 16.0, h: 16.0 },
-            if is_active || is_hov { 0.95 } else { 0.65 },
-        );
+        if cat == SettingsCategory::Update {
+            // Red notification dot in place of `>` chevron (exact mockup)
+            fill_rr(
+                &p.dc_rt,
+                RectF { x: rr.x + rr.w - 22.0, y: rr.y + 14.5, w: 7.0, h: 7.0 },
+                3.5,
+                &b_red,
+            );
+        } else {
+            draw_bmp(
+                &p.dc_rt,
+                p.icons.arrow_right(dark),
+                RectF { x: rr.x + rr.w - 26.0, y: rr.y + 10.0, w: 16.0, h: 16.0 },
+                if is_active || is_hov { 0.95 } else { 0.65 },
+            );
+        }
         p.hits.push((rr, CascadeHit::Category(cat)));
-        y += 42.0;
+        y += MAIN_CAT_ROW_STEP;
     }
 }
 
@@ -973,7 +1131,9 @@ fn draw_themes_panel(
     cfg: &AppConfig,
     s: &Strings,
     cascade: &SettingsCascadeState,
+    save_dirty: bool,
     hover: &CascadeHit,
+    pressed: &CascadeHit,
     fmt_item: &IDWriteTextFormat,
     fmt_center: &IDWriteTextFormat,
     fmt_small: &IDWriteTextFormat,
@@ -1008,30 +1168,12 @@ fn draw_themes_panel(
         &b_sub,
     );
 
-    // Theme mode segmented control (Dark / Light / System) with smooth Expanding Label transition
+    // Expanding Label theme mode segmented control
     let mode_y = 44.0;
     let modes = [
-        (
-            0usize,
-            ThemeMode::Dark,
-            s.settings_mode_dark,
-            p.icons.moon(false, dark),
-            p.icons.moon(true, dark),
-        ),
-        (
-            1usize,
-            ThemeMode::Light,
-            s.settings_mode_light,
-            p.icons.sun(false, dark),
-            p.icons.sun(true, dark),
-        ),
-        (
-            2usize,
-            ThemeMode::System,
-            s.settings_mode_system,
-            p.icons.desktop(false, dark),
-            p.icons.desktop(true, dark),
-        ),
+        (0usize, ThemeMode::Dark, s.settings_mode_dark, p.icons.moon(false, dark), p.icons.moon(true, dark)),
+        (1usize, ThemeMode::Light, s.settings_mode_light, p.icons.sun(false, dark), p.icons.sun(true, dark)),
+        (2usize, ThemeMode::System, s.settings_mode_system, p.icons.desktop(false, dark), p.icons.desktop(true, dark)),
     ];
     let active_w = 104.0;
     let idle_w = 40.0;
@@ -1040,8 +1182,7 @@ fn draw_themes_panel(
         idle_w + (active_w - idle_w) * cascade.mode_weights[1].clamp(0.0, 1.0),
         idle_w + (active_w - idle_w) * cascade.mode_weights[2].clamp(0.0, 1.0),
     ];
-    let total_mode_w = widths[0] + widths[1] + widths[2];
-    let mode_gap = ((inner_w - total_mode_w) * 0.5).max(4.0);
+    let mode_gap = ((inner_w - (widths[0] + widths[1] + widths[2])) * 0.5).max(4.0);
     let mut mx = pad;
     for (i, mode, lbl, ic_outline, ic_fill) in modes {
         let w_frac = cascade.mode_weights[i].clamp(0.0, 1.0);
@@ -1056,8 +1197,6 @@ fn draw_themes_panel(
         } else if *hover == CascadeHit::ThemeModeBtn(mode) {
             fill_rr(&p.dc_rt, br, 17.0, &b_hov);
         }
-
-        // Clip inside expanding pill so text fades & expands cleanly without overflowing
         if w_frac > 0.12 {
             let lbl_alpha = ((w_frac - 0.12) / 0.88).clamp(0.0, 1.0);
             if let Ok(b_lbl) = unsafe {
@@ -1079,8 +1218,6 @@ fn draw_themes_panel(
                 }
             }
         }
-
-        // Smoothly slide icon from center (idle) to right edge (active) and cross-fade outline ↔ fill
         let icon_x_idle = br.x + (bw - 17.0) * 0.5;
         let icon_x_act = br.x + bw - 29.0;
         let icon_x = icon_x_idle + (icon_x_act - icon_x_idle) * w_frac;
@@ -1091,12 +1228,11 @@ fn draw_themes_panel(
         if w_frac > 0.01 {
             draw_bmp(&p.dc_rt, ic_fill, ic_r, 0.96 * w_frac);
         }
-
         p.hits.push((br, CascadeHit::ThemeModeBtn(mode)));
         mx += bw + mode_gap;
     }
 
-    // Presets row with `return-down-back.svg` reset button on the LEFT of the Presets pill
+    // Presets row with disabled/active `return-down-back.svg` reset button
     let presets_y = 96.0;
     draw_txt(
         &p.dc_rt,
@@ -1106,37 +1242,57 @@ fn draw_themes_panel(
         &b_txt,
     );
     let preset_btn = RectF { x: pad + inner_w - 166.0, y: presets_y, w: 166.0, h: 34.0 };
+    let is_default = cfg.is_default_palette();
     let reset_r = RectF { x: preset_btn.x - 34.0, y: presets_y + 2.0, w: 30.0, h: 30.0 };
-    if *hover == CascadeHit::ResetThemeBtn {
+    if !is_default && *hover == CascadeHit::ResetThemeBtn {
         fill_rr(&p.dc_rt, reset_r, 8.0, &b_sel);
     }
     draw_bmp(
         &p.dc_rt,
         p.icons.return_back(dark),
         RectF { x: reset_r.x + 7.0, y: reset_r.y + 7.0, w: 16.0, h: 16.0 },
-        if *hover == CascadeHit::ResetThemeBtn { 0.98 } else { 0.72 },
+        if is_default {
+            0.25
+        } else if *hover == CascadeHit::ResetThemeBtn {
+            0.98
+        } else {
+            0.78
+        },
     );
-    p.hits.push((reset_r, CascadeHit::ResetThemeBtn));
+    if !is_default {
+        p.hits.push((reset_r, CascadeHit::ResetThemeBtn));
+    }
 
-    if (cascade.presets_open && cascade.presets_target_alpha > 0.5)
-        || *hover == CascadeHit::PresetsBtn
-    {
-        fill_rr(&p.dc_rt, preset_btn, 17.0, &b_sel);
+    let presets_is_open = cascade.presets_open && cascade.presets_target_alpha > 0.5;
+    let p_press_y = if *pressed == CascadeHit::PresetsBtn { 1.0 } else { 0.0 };
+    let preset_draw_r = RectF { y: preset_btn.y + p_press_y, ..preset_btn };
+    if presets_is_open || *hover == CascadeHit::PresetsBtn {
+        fill_rr(&p.dc_rt, preset_draw_r, 17.0, &b_sel);
     } else {
-        fill_rr(&p.dc_rt, preset_btn, 17.0, &b_elev);
+        fill_rr(&p.dc_rt, preset_draw_r, 17.0, &b_elev);
     }
     let preset_lbl = cfg.active_preset_label(is_es);
     draw_txt(
         &p.dc_rt,
         &preset_lbl,
         fmt_item,
-        RectF { x: preset_btn.x + 14.0, y: preset_btn.y, w: preset_btn.w - 38.0, h: preset_btn.h },
+        RectF {
+            x: preset_draw_r.x + 14.0,
+            y: preset_draw_r.y,
+            w: preset_draw_r.w - 38.0,
+            h: preset_draw_r.h,
+        },
         &b_txt,
     );
     draw_bmp(
         &p.dc_rt,
-        p.icons.arrow_down(dark),
-        RectF { x: preset_btn.x + preset_btn.w - 25.0, y: preset_btn.y + 9.5, w: 15.0, h: 15.0 },
+        if presets_is_open { p.icons.arrow_up(dark) } else { p.icons.arrow_down(dark) },
+        RectF {
+            x: preset_draw_r.x + preset_draw_r.w - 25.0,
+            y: preset_draw_r.y + 9.5,
+            w: 15.0,
+            h: 15.0,
+        },
         0.85,
     );
     p.hits.push((preset_btn, CascadeHit::PresetsBtn));
@@ -1185,8 +1341,16 @@ fn draw_themes_panel(
         ));
 
         let hex_r = RectF { x: pill.x + 58.0, y: pill.y, w: pill.w - 66.0, h: pill.h };
-        let display_hex = if editing {
+        if editing && cascade.hex_select_all {
+            let sel_pill = RectF { x: hex_r.x - 2.0, y: hex_r.y + 7.0, w: 68.0, h: hex_r.h - 14.0 };
+            if let Ok(b_hsel) = unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.accent, 0.35), None) } {
+                fill_rr(&p.dc_rt, sel_pill, 4.0, &b_hsel);
+            }
+        }
+        let display_hex = if editing && !cascade.hex_select_all {
             format!("{}|", cascade.hex_buf)
+        } else if editing {
+            cascade.hex_buf.clone()
         } else {
             hex_val.to_ascii_uppercase()
         };
@@ -1195,7 +1359,9 @@ fn draw_themes_panel(
         cy += 44.0;
     }
 
-    // Save theme button / inline name input
+    // Responsive `Guardar tema` button:
+    // - Disabled when `!save_dirty` (cannot save identical duplicates)
+    // - Active idle: Accent 30% opacity; hover eases 30% -> 70%; press compresses + 85% opacity
     let save_r = RectF { x: pad, y: 290.0, w: inner_w, h: 36.0 };
     if cascade.saving_theme {
         fill_rr(&p.dc_rt, save_r, 18.0, &b_sel);
@@ -1212,27 +1378,70 @@ fn draw_themes_panel(
             RectF { x: save_r.x + 16.0, y: save_r.y, w: save_r.w - 32.0, h: save_r.h },
             if cascade.theme_name_buf.is_empty() { &b_sub } else { &b_txt },
         );
-    } else {
-        if *hover == CascadeHit::SaveThemeBtn {
-            fill_rr(&p.dc_rt, save_r, 18.0, &b_sel);
-        } else {
-            fill_rr(&p.dc_rt, save_r, 18.0, &b_elev);
+        p.hits.push((save_r, CascadeHit::SaveThemeBtn));
+    } else if !save_dirty {
+        if let Ok(b_dis) = unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&elev, 0.50), None) } {
+            fill_rr(&p.dc_rt, save_r, 18.0, &b_dis);
         }
         draw_bmp(
             &p.dc_rt,
             p.icons.bookmark(dark),
             RectF { x: save_r.x + (save_r.w - 116.0) * 0.5, y: save_r.y + 10.0, w: 16.0, h: 16.0 },
-            0.9,
+            0.35,
         );
-        draw_txt(
+        if let Ok(b_dis_txt) = unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.text_secondary, 0.45), None) } {
+            draw_txt(
+                &p.dc_rt,
+                s.settings_save_theme,
+                fmt_center,
+                RectF { x: save_r.x + 18.0, y: save_r.y, w: save_r.w - 18.0, h: save_r.h },
+                &b_dis_txt,
+            );
+        }
+    } else {
+        let is_pressed = *pressed == CascadeHit::SaveThemeBtn;
+        let press_y = if is_pressed { 1.2 } else { 0.0 };
+        let press_inset = if is_pressed { 1.5 } else { 0.0 };
+        let draw_r = RectF {
+            x: save_r.x + press_inset,
+            y: save_r.y + press_y,
+            w: save_r.w - press_inset * 2.0,
+            h: save_r.h - press_inset,
+        };
+        let alpha = if is_pressed {
+            0.85
+        } else {
+            0.30 + 0.40 * cascade.save_hover_frac.clamp(0.0, 1.0)
+        };
+        if let Ok(b_save_bg) = unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.accent, alpha), None) } {
+            fill_rr(&p.dc_rt, draw_r, 18.0, &b_save_bg);
+        }
+        if let Ok(b_save_brd) = unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.accent, 0.55), None) } {
+            stroke_rr(&p.dc_rt, draw_r, 18.0, &b_save_brd, 0.9);
+        }
+        let fg_hex = if alpha >= 0.50 {
+            contrast_text_for(&t.accent)
+        } else {
+            &t.text_primary
+        };
+        let fg_is_light = fg_hex.eq_ignore_ascii_case("#FFFFFF") || dark;
+        draw_bmp(
             &p.dc_rt,
-            s.settings_save_theme,
-            fmt_center,
-            RectF { x: save_r.x + 18.0, y: save_r.y, w: save_r.w - 18.0, h: save_r.h },
-            &b_txt,
+            p.icons.bookmark(if alpha >= 0.50 { fg_hex == "#FFFFFF" } else { fg_is_light }),
+            RectF { x: draw_r.x + (draw_r.w - 116.0) * 0.5, y: draw_r.y + 10.0, w: 16.0, h: 16.0 },
+            0.96,
         );
+        if let Ok(b_fg) = unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(fg_hex, 1.0), None) } {
+            draw_txt(
+                &p.dc_rt,
+                s.settings_save_theme,
+                fmt_center,
+                RectF { x: draw_r.x + 18.0, y: draw_r.y, w: draw_r.w - 18.0, h: draw_r.h },
+                &b_fg,
+            );
+        }
+        p.hits.push((save_r, CascadeHit::SaveThemeBtn));
     }
-    p.hits.push((save_r, CascadeHit::SaveThemeBtn));
 
     (swatch_rects, preset_btn)
 }
@@ -1242,39 +1451,50 @@ fn draw_presets_panel(
     p: &mut LayeredPopup,
     cfg: &AppConfig,
     is_es: bool,
+    cascade: &SettingsCascadeState,
     entries: &[ThemeEntry],
-    scroll: usize,
     list_h: f32,
     hover: &CascadeHit,
     fmt_item: &IDWriteTextFormat,
+    fmt_small_center: &IDWriteTextFormat,
 ) {
     p.hits.clear();
     let dark = cfg.is_dark();
     let t = &cfg.theme_tokens;
-    let active_label = cfg.active_preset_label(is_es);
+    let active_label = cascade
+        .presets_snapshot
+        .as_ref()
+        .and_then(|s| s.active_custom_theme.as_deref().or(s.active_catalog_theme.as_deref()))
+        .map(str::to_string)
+        .unwrap_or_else(|| cfg.active_preset_label(is_es));
     let Ok(b_bg) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&cfg.surface_popup(), 1.0), None) }) else { return };
     let Ok(b_div) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.divider, 1.0), None) }) else { return };
     let Ok(b_sel) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.bg_row_selected, 1.0), None) }) else { return };
     let Ok(b_hov) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.bg_row_hover, 1.0), None) }) else { return };
     let Ok(b_txt) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.text_primary, 1.0), None) }) else { return };
+    let Ok(b_sub) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.text_secondary, 1.0), None) }) else { return };
+    let Ok(b_red) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f("#EF4444", 1.0), None) }) else { return };
 
     let card = RectF { x: 0.75, y: 0.75, w: PRESETS_W - 1.5, h: list_h - 1.5 };
     fill_rr(&p.dc_rt, card, 14.0, &b_bg);
     stroke_rr(&p.dc_rt, card, 14.0, &b_div, 1.0);
 
-    let skip = scroll.min(entries.len().saturating_sub(PRESETS_MAX_VISIBLE));
+    let total = entries.len();
+    let has_overflow = total > PRESETS_MAX_VISIBLE;
+    let max_scroll = total.saturating_sub(PRESETS_MAX_VISIBLE);
+    let skip = cascade.presets_scroll.min(max_scroll);
+    let now = Instant::now();
+
+    let list_w = if has_overflow { PRESETS_W - 18.0 } else { PRESETS_W - 12.0 };
     let mut y = 6.0;
     for (idx, entry) in entries.iter().enumerate().skip(skip).take(PRESETS_MAX_VISIBLE) {
-        let rr = RectF { x: 6.0, y, w: PRESETS_W - 12.0, h: PRESETS_ROW_H };
+        let rr = RectF { x: 6.0, y, w: list_w, h: PRESETS_ROW_H };
         let is_active = entry.name.eq_ignore_ascii_case(&active_label)
             || (entry.source == ThemeSource::Builtin
-                && cfg.active_custom_theme.is_none()
-                && cfg.active_catalog_theme.is_none()
-                && ((cfg.is_dark() && entry.name.starts_with("Oscuro pred"))
-                    || (cfg.is_dark() && entry.name == "Default Dark")
-                    || (!cfg.is_dark() && entry.name.starts_with("Claro pred"))
-                    || (!cfg.is_dark() && entry.name == "Default Light")));
-        let is_hov = *hover == CascadeHit::PresetEntry(idx)
+                && active_label.eq_ignore_ascii_case("Oscuro")
+                && entry.name.starts_with("Oscuro pred"));
+        let is_hov = cascade.presets_highlight == Some(idx)
+            || *hover == CascadeHit::PresetEntry(idx)
             || *hover == CascadeHit::PresetCustomDelete(idx);
 
         if is_active {
@@ -1294,7 +1514,7 @@ fn draw_presets_panel(
             &p.dc_rt,
             &entry.name,
             fmt_item,
-            RectF { x: rr.x + 12.0, y: rr.y, w: rr.w - 12.0 - right_pad, h: rr.h },
+            RectF { x: rr.x + 12.0, y: rr.y, w: (rr.w - 12.0 - right_pad).max(30.0), h: rr.h },
             &b_txt,
         );
 
@@ -1302,31 +1522,95 @@ fn draw_presets_panel(
             draw_bmp(
                 &p.dc_rt,
                 p.icons.checkmark(dark),
-                RectF { x: rr.x + rr.w - 24.0, y: rr.y + 6.5, w: 15.0, h: 15.0 },
+                RectF { x: rr.x + rr.w - 22.0, y: rr.y + 6.5, w: 15.0, h: 15.0 },
                 0.96,
             );
         }
         p.hits.push((rr, CascadeHit::PresetEntry(idx)));
 
-        if entry.source == ThemeSource::UserSaved && is_hov {
+        // Hold-to-delete trash icon with circular 1.6s progress ring for user-saved themes
+        let hold_prog = cascade.trash_hold_progress(idx, now);
+        if entry.source == ThemeSource::UserSaved && (is_hov || hold_prog > 0.0) {
             let del_x = if is_active { rr.x + rr.w - 46.0 } else { rr.x + rr.w - 26.0 };
             let del_r = RectF { x: del_x, y: rr.y + 3.0, w: 22.0, h: 22.0 };
+            let dcx = del_r.x + del_r.w * 0.5;
+            let dcy = del_r.y + del_r.h * 0.5;
+            if hold_prog > 0.0 {
+                if let Ok(b_trk) = unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.divider, 0.7), None) } {
+                    stroke_rr(&p.dc_rt, RectF { x: dcx - 10.0, y: dcy - 10.0, w: 20.0, h: 20.0 }, 10.0, &b_trk, 1.8);
+                }
+                if let Some(factory) = unsafe { p.dc_rt.GetFactory().ok() } {
+                    draw_progress_arc(&factory, &p.dc_rt, dcx, dcy, 10.0, hold_prog, &b_red);
+                }
+            }
             draw_bmp(
                 &p.dc_rt,
                 p.icons.trash(dark),
-                RectF { x: del_r.x + 4.0, y: del_r.y + 4.0, w: 14.0, h: 14.0 },
-                if *hover == CascadeHit::PresetCustomDelete(idx) { 1.0 } else { 0.65 },
+                RectF { x: del_r.x + 4.5, y: del_r.y + 4.5, w: 13.0, h: 13.0 },
+                if hold_prog > 0.0 || *hover == CascadeHit::PresetCustomDelete(idx) {
+                    1.0
+                } else {
+                    0.68
+                },
             );
             p.hits.push((del_r, CascadeHit::PresetCustomDelete(idx)));
         }
-
         y += PRESETS_ROW_H;
     }
+
+    // Minimalist scrollbar + bottom arrow/pill indicator when more themes exist
+    if has_overflow {
+        let track_top = 8.0;
+        let track_h = (vis_rows_h() - 4.0).max(24.0);
+        let thumb_h = (track_h * (PRESETS_MAX_VISIBLE as f32 / total as f32)).clamp(20.0, track_h);
+        let frac = if max_scroll > 0 { skip as f32 / max_scroll as f32 } else { 0.0 };
+        let thumb_r = RectF {
+            x: PRESETS_W - 8.0,
+            y: track_top + (track_h - thumb_h) * frac,
+            w: 3.0,
+            h: thumb_h,
+        };
+        if let Ok(b_th) = unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.text_secondary, 0.50), None) } {
+            fill_rr(&p.dc_rt, thumb_r, 1.5, &b_th);
+        }
+
+        let remaining = total.saturating_sub(skip + PRESETS_MAX_VISIBLE);
+        let footer_r = RectF { x: 8.0, y: list_h - 20.0, w: PRESETS_W - 16.0, h: 16.0 };
+        if remaining > 0 {
+            draw_bmp(
+                &p.dc_rt,
+                p.icons.arrow_down(dark),
+                RectF { x: footer_r.x + footer_r.w * 0.5 - 24.0, y: footer_r.y + 1.0, w: 13.0, h: 13.0 },
+                0.78,
+            );
+            draw_txt(
+                &p.dc_rt,
+                &format!("+{remaining}"),
+                fmt_small_center,
+                RectF { x: footer_r.x + footer_r.w * 0.5 - 10.0, y: footer_r.y, w: 34.0, h: footer_r.h },
+                &b_sub,
+            );
+            p.hits.push((footer_r, CascadeHit::PresetScrollMore));
+        } else if skip > 0 {
+            draw_bmp(
+                &p.dc_rt,
+                p.icons.arrow_up(dark),
+                RectF { x: footer_r.x + footer_r.w * 0.5 - 6.5, y: footer_r.y + 1.0, w: 13.0, h: 13.0 },
+                0.78,
+            );
+            p.hits.push((footer_r, CascadeHit::PresetScrollUp));
+        }
+    }
+}
+
+const fn vis_rows_h() -> f32 {
+    PRESETS_MAX_VISIBLE as f32 * PRESETS_ROW_H
 }
 
 fn draw_picker_panel(
     p: &mut LayeredPopup,
     cfg: &AppConfig,
+    cascade: &SettingsCascadeState,
     target: ColorTokenTarget,
     cache: &mut ColorPickerCache,
 ) -> (RectTuple, RectTuple) {
@@ -1351,8 +1635,9 @@ fn draw_picker_panel(
     fill_rr(&p.dc_rt, card, 14.0, &b_bg);
     stroke_rr(&p.dc_rt, card, 14.0, &b_div, 1.0);
 
-    let active_hex = cfg.get_custom_color(target);
-    let (hue, sat, val) = hex_to_hsv(active_hex);
+    // Use persistent per-channel HSV so dragging to white/black NEVER resets hue back to red!
+    let (hue, sat, val) = cascade.picker_hsv[color_target_idx(target)];
+    let active_hex = hsv_to_hex(hue, sat, val);
     let pure_hue_hex = hsv_to_hex(hue, 1.0, 1.0);
 
     let pad = 6.0;
@@ -1379,16 +1664,14 @@ fn draw_picker_panel(
     }
     p.hits.push((hue_r, CascadeHit::PickerHueBar));
 
-    // Crisp circular SV handle filled with exact current color + white ring (unclipped thanks to margin)
     let hx = sv_r.x + sat.clamp(0.0, 1.0) * sv_r.w;
     let hy = sv_r.y + (1.0 - val.clamp(0.0, 1.0)) * sv_r.h;
     let sv_handle = RectF { x: hx - 8.0, y: hy - 8.0, w: 16.0, h: 16.0 };
-    if let Ok(b_cur) = unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(active_hex, 1.0), None) } {
+    if let Ok(b_cur) = unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&active_hex, 1.0), None) } {
         fill_rr(&p.dc_rt, sv_handle, 8.0, &b_cur);
     }
     stroke_rr(&p.dc_rt, sv_handle, 8.0, &b_wht, 1.8);
 
-    // Crisp circular Hue handle filled with pure hue color + white ring
     let hpx = hue_r.x + (hue / 360.0).clamp(0.0, 1.0) * hue_r.w;
     let hpy = hue_r.y + hue_r.h * 0.5;
     let hue_handle = RectF { x: hpx - 8.0, y: hpy - 8.0, w: 16.0, h: 16.0 };
@@ -1460,6 +1743,7 @@ fn draw_shortcuts_panel(
     app_state: &AppState,
     cfg: &AppConfig,
     s: &Strings,
+    cascade: &SettingsCascadeState,
     hover: &CascadeHit,
     fmt_item: &IDWriteTextFormat,
     fmt_val: &IDWriteTextFormat,
@@ -1472,6 +1756,7 @@ fn draw_shortcuts_panel(
     let Ok(b_hov) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.bg_row_hover, 1.0), None) }) else { return };
     let Ok(b_acc) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.accent, 1.0), None) }) else { return };
     let Ok(b_txt) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.text_primary, 1.0), None) }) else { return };
+    let Ok(b_err) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f("#EF4444", 1.0), None) }) else { return };
 
     let card = RectF { x: 0.75, y: 0.75, w: SUB_SHORTCUTS_W - 1.5, h: SUB_SHORTCUTS_H - 1.5 };
     fill_rr(&p.dc_rt, card, 14.0, &b_bg);
@@ -1528,13 +1813,7 @@ fn draw_shortcuts_panel(
         } else if *hover == hit {
             fill_rr(&p.dc_rt, rr, 8.0, &b_hov);
         }
-        draw_txt(
-            &p.dc_rt,
-            label,
-            fmt_item,
-            RectF { x: rr.x + 8.0, y: rr.y, w: 142.0, h: rr.h },
-            &b_txt,
-        );
+        draw_txt(&p.dc_rt, label, fmt_item, RectF { x: rr.x + 8.0, y: rr.y, w: 142.0, h: rr.h }, &b_txt);
         let val_r = RectF { x: rr.x + rr.w - 114.0, y: rr.y, w: 106.0, h: rr.h - 4.0 };
         draw_txt(&p.dc_rt, &value, fmt_val, val_r, &b_txt);
         unsafe {
@@ -1549,13 +1828,109 @@ fn draw_shortcuts_panel(
         p.hits.push((rr, hit));
         y += 37.0;
     }
+
+    if let Some((err_msg, until)) = &cascade.shortcut_error {
+        if Instant::now() < *until {
+            draw_txt(
+                &p.dc_rt,
+                err_msg,
+                fmt_val,
+                RectF { x: 14.0, y: 158.0, w: SUB_SHORTCUTS_W - 28.0, h: 18.0 },
+                &b_err,
+            );
+        }
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_update_panel(
+    p: &mut LayeredPopup,
+    cfg: &AppConfig,
+    s: &Strings,
+    upd: &UpdateView<'_>,
+    hover: &CascadeHit,
+    pressed: &CascadeHit,
+    fmt_item: &IDWriteTextFormat,
+    fmt_center: &IDWriteTextFormat,
+    fmt_notes: &IDWriteTextFormat,
+) {
+    p.hits.clear();
+    let t = &cfg.theme_tokens;
+    let elev = cfg.surface_elevated();
+    let Ok(b_bg) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&cfg.surface_popup(), 1.0), None) }) else { return };
+    let Ok(b_elev) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&elev, 1.0), None) }) else { return };
+    let Ok(b_div) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.divider, 1.0), None) }) else { return };
+    let Ok(b_acc) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.accent, 1.0), None) }) else { return };
+    let Ok(b_sel) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.bg_row_selected, 1.0), None) }) else { return };
+    let Ok(b_txt) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.text_primary, 1.0), None) }) else { return };
+    let Ok(b_sub) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.text_secondary, 1.0), None) }) else { return };
+    let Ok(b_err) = (unsafe { p.dc_rt.CreateSolidColorBrush(&color_f("#EF4444", 1.0), None) }) else { return };
+
+    let card = RectF { x: 0.75, y: 0.75, w: SUB_UPDATE_W - 1.5, h: SUB_UPDATE_H - 1.5 };
+    fill_rr(&p.dc_rt, card, 14.0, &b_bg);
+    stroke_rr(&p.dc_rt, card, 14.0, &b_div, 1.0);
+
+    let pad = 16.0;
+    let iw = SUB_UPDATE_W - pad * 2.0;
+    let header = if let Some(info) = upd.info {
+        format!("JustFind v{CURRENT_VERSION} → v{}", info.version)
+    } else {
+        format!("JustFind v{CURRENT_VERSION}")
+    };
+    draw_txt(&p.dc_rt, &header, fmt_item, RectF { x: pad, y: 14.0, w: iw, h: 22.0 }, &b_txt);
+
+    let notes = upd
+        .info
+        .map(|i| i.notes.as_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("Mejoras de rendimiento y correcciones.");
+    draw_txt(&p.dc_rt, notes, fmt_notes, RectF { x: pad, y: 40.0, w: iw, h: 66.0 }, &b_sub);
+
+    if let Some(err) = upd.error {
+        draw_txt(&p.dc_rt, err, fmt_center, RectF { x: pad, y: 108.0, w: iw, h: 18.0 }, &b_err);
+    } else if upd.downloading {
+        let lbl = format!("{} {}%", s.settings_update_downloading, upd.download_pct);
+        draw_txt(&p.dc_rt, &lbl, fmt_center, RectF { x: pad, y: 108.0, w: iw, h: 16.0 }, &b_sub);
+        let trk = RectF { x: pad, y: 128.0, w: iw, h: 6.0 };
+        fill_rr(&p.dc_rt, trk, 3.0, &b_elev);
+        let fill_w = (iw * (upd.download_pct as f32 / 100.0)).max(6.0);
+        fill_rr(&p.dc_rt, RectF { w: fill_w, ..trk }, 3.0, &b_acc);
+    }
+
+    let btn_y = 140.0;
+    let btn_now = RectF { x: pad, y: btn_y, w: iw - 92.0, h: 32.0 };
+    if !upd.downloading {
+        let press_y = if *pressed == CascadeHit::UpdateNowBtn { 1.0 } else { 0.0 };
+        let draw_now = RectF { y: btn_now.y + press_y, ..btn_now };
+        let alpha = if *hover == CascadeHit::UpdateNowBtn { 0.72 } else { 0.34 };
+        if let Ok(b_bg_now) = unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(&t.accent, alpha), None) } {
+            fill_rr(&p.dc_rt, draw_now, 16.0, &b_bg_now);
+        }
+        let fg = if alpha >= 0.5 { contrast_text_for(&t.accent) } else { &t.text_primary };
+        if let Ok(b_fg) = unsafe { p.dc_rt.CreateSolidColorBrush(&color_f(fg, 1.0), None) } {
+            draw_txt(&p.dc_rt, s.settings_update_now, fmt_center, draw_now, &b_fg);
+        }
+        p.hits.push((btn_now, CascadeHit::UpdateNowBtn));
+    }
+
+    let btn_later = RectF { x: pad + iw - 84.0, y: btn_y, w: 84.0, h: 32.0 };
+    if *hover == CascadeHit::UpdateLaterBtn {
+        fill_rr(&p.dc_rt, btn_later, 16.0, &b_sel);
+    } else {
+        fill_rr(&p.dc_rt, btn_later, 16.0, &b_elev);
+    }
+    draw_txt(&p.dc_rt, s.settings_update_later, fmt_center, btn_later, &b_sub);
+    p.hits.push((btn_later, CascadeHit::UpdateLaterBtn));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_more_panel(
     p: &mut LayeredPopup,
     cfg: &AppConfig,
     s: &Strings,
+    upd: &UpdateView<'_>,
     hover: &CascadeHit,
+    pressed: &CascadeHit,
     fmt_item: &IDWriteTextFormat,
     fmt_small: &IDWriteTextFormat,
     fmt_center: &IDWriteTextFormat,
@@ -1579,13 +1954,7 @@ fn draw_more_panel(
     let pad = 14.0;
     let iw = SUB_MORE_W - pad * 2.0;
 
-    draw_txt(
-        &p.dc_rt,
-        s.settings_more_entrance,
-        fmt_item,
-        RectF { x: pad, y: 12.0, w: iw, h: 18.0 },
-        &b_sub,
-    );
+    draw_txt(&p.dc_rt, s.settings_more_entrance, fmt_item, RectF { x: pad, y: 12.0, w: iw, h: 18.0 }, &b_sub);
     let half_w = (iw - 8.0) * 0.5;
     for (i, (is_center, lbl)) in [
         (false, s.settings_entrance_spring),
@@ -1610,8 +1979,9 @@ fn draw_more_panel(
         (CascadeHit::MorePreviewFollow, cfg.preview_follow_selection, s.settings_preview_follow),
         (CascadeHit::MoreStartWindows, cfg.start_with_windows, s.settings_start_windows),
         (CascadeHit::MoreCloseExits, cfg.close_exits_app, s.settings_close_exits),
+        (CascadeHit::MoreAutoUpdates, cfg.auto_check_updates, s.settings_update_auto),
     ];
-    let mut y = 74.0;
+    let mut y = 72.0;
     for (hit, checked, lbl) in toggles {
         let r = RectF { x: pad, y, w: iw, h: 28.0 };
         if *hover == hit {
@@ -1621,32 +1991,39 @@ fn draw_more_panel(
         if checked {
             fill_rr(&p.dc_rt, check_r, 4.0, &b_sel);
             stroke_rr(&p.dc_rt, check_r, 4.0, &b_txt, 0.9);
-            draw_bmp(
-                &p.dc_rt,
-                p.icons.checkmark(dark),
-                RectF { x: check_r.x + 2.0, y: check_r.y + 2.0, w: 11.0, h: 11.0 },
-                0.96,
-            );
+            draw_bmp(&p.dc_rt, p.icons.checkmark(dark), RectF { x: check_r.x + 2.0, y: check_r.y + 2.0, w: 11.0, h: 11.0 }, 0.96);
         } else {
             stroke_rr(&p.dc_rt, check_r, 4.0, &b_sub, 0.9);
         }
-        draw_txt(
-            &p.dc_rt,
-            lbl,
-            fmt_small,
-            RectF { x: r.x + 28.0, y: r.y, w: r.w - 32.0, h: r.h },
-            &b_txt,
-        );
+        draw_txt(&p.dc_rt, lbl, fmt_small, RectF { x: r.x + 28.0, y: r.y, w: r.w - 32.0, h: r.h }, &b_txt);
         p.hits.push((r, hit));
-        y += 30.0;
+        y += 29.0;
     }
 
-    let btn_r = RectF { x: pad, y: 196.0, w: iw, h: 32.0 };
-    if *hover == CascadeHit::MoreOpenFloating {
-        fill_rr(&p.dc_rt, btn_r, 16.0, &b_sel);
+    let check_r = RectF { x: pad, y: 222.0, w: iw, h: 30.0 };
+    let chk_press = if *pressed == CascadeHit::MoreCheckUpdatesBtn { 1.0 } else { 0.0 };
+    let check_draw = RectF { y: check_r.y + chk_press, ..check_r };
+    if *hover == CascadeHit::MoreCheckUpdatesBtn {
+        fill_rr(&p.dc_rt, check_draw, 15.0, &b_sel);
     } else {
-        fill_rr(&p.dc_rt, btn_r, 16.0, &b_elev);
+        fill_rr(&p.dc_rt, check_draw, 15.0, &b_elev);
     }
-    draw_txt(&p.dc_rt, s.item_switch_floating, fmt_center, btn_r, &b_txt);
+    let chk_lbl = if upd.checking {
+        s.settings_update_checking
+    } else {
+        s.settings_update_check
+    };
+    draw_txt(&p.dc_rt, chk_lbl, fmt_center, check_draw, &b_txt);
+    p.hits.push((check_r, CascadeHit::MoreCheckUpdatesBtn));
+
+    let btn_r = RectF { x: pad, y: 260.0, w: iw, h: 32.0 };
+    let fl_press = if *pressed == CascadeHit::MoreOpenFloating { 1.0 } else { 0.0 };
+    let btn_draw = RectF { y: btn_r.y + fl_press, ..btn_r };
+    if *hover == CascadeHit::MoreOpenFloating {
+        fill_rr(&p.dc_rt, btn_draw, 16.0, &b_sel);
+    } else {
+        fill_rr(&p.dc_rt, btn_draw, 16.0, &b_elev);
+    }
+    draw_txt(&p.dc_rt, s.item_switch_floating, fmt_center, btn_draw, &b_txt);
     p.hits.push((btn_r, CascadeHit::MoreOpenFloating));
 }
