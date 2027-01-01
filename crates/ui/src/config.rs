@@ -679,6 +679,20 @@ impl AppConfig {
         {
             self.active_custom_theme = None;
         }
+        if self
+            .last_dark_theme
+            .as_ref()
+            .is_some_and(|t| t.is_custom && t.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        {
+            self.last_dark_theme = None;
+        }
+        if self
+            .last_light_theme
+            .as_ref()
+            .is_some_and(|t| t.is_custom && t.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        {
+            self.last_light_theme = None;
+        }
         self.custom_themes.len() != before
     }
 

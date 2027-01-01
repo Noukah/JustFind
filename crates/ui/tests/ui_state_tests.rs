@@ -931,9 +931,17 @@ fn settings_cascade_safe_triangle_hex_and_custom_themes() {
     assert!(cs.cancel_presets_preview(&mut cfg_for_cs));
     assert_eq!(cfg_for_cs.custom_accent, orig_accent);
 
-    // Hold-to-delete progress starts at 0 and reaches 1 after HOLD_DELETE_MS
+    // Hold-to-delete progress starts at 0 and reaches 1 after HOLD_DELETE_MS (mouse & Enter key)
+    use desktop_search_ui::settings_cascade::{
+        DeletingTheme, TrashHoldSource, TrashHoldState, DELETE_FADE_MS,
+    };
     let started = Instant::now();
-    cs.trash_hold = Some((0, "Test".into(), started));
+    cs.trash_hold = Some(TrashHoldState {
+        idx: 0,
+        name: "Test".into(),
+        started_at: started,
+        source: TrashHoldSource::EnterKey,
+    });
     assert!(cs.trash_hold_progress(0, started) < 0.05);
     assert_eq!(cs.trash_hold_progress(1, started), 0.0);
     assert_eq!(
@@ -941,6 +949,27 @@ fn settings_cascade_safe_triangle_hex_and_custom_themes() {
         1.0
     );
     cs.trash_hold = None;
+
+    // Fade-out animation smoothly lowers opacity and fires take_finished_delete once complete
+    cs.deleting_theme = Some(DeletingTheme {
+        name: "Test".into(),
+        elapsed_ms: 0.0,
+    });
+    assert!((cs.deleting_row_alpha("test") - 1.0).abs() < 0.001);
+    cs.tick(DELETE_FADE_MS * 0.5);
+    let mid_alpha = cs.deleting_row_alpha("Test");
+    assert!(mid_alpha > 0.1 && mid_alpha < 0.5);
+    assert!(cs.take_finished_delete().is_none());
+    cs.tick(DELETE_FADE_MS);
+    assert_eq!(cs.take_finished_delete().as_deref(), Some("Test"));
+    assert!(cs.deleting_theme.is_none());
+
+    // Polarity lock keeps Presets list stable while live-previewing
+    let mut lock_cfg = AppConfig::default();
+    cs.toggle_presets(&lock_cfg);
+    assert_eq!(cs.presets_polarity_dark, Some(true));
+    assert!(cs.cancel_presets_preview(&mut lock_cfg));
+    assert_eq!(cs.presets_polarity_dark, None);
 
     // Expanding label smoothly interpolates weights [Dark, Light, System]
     cs.snap_mode_index(0);
@@ -965,6 +994,7 @@ fn settings_cascade_safe_triangle_hex_and_custom_themes() {
     assert_eq!(cfg.custom_accent, "#E11D48");
     assert!(cfg.delete_custom_theme("Rojo Neón"));
     assert!(cfg.custom_themes.is_empty());
+    assert!(cfg.last_dark_theme.is_none());
     cfg.theme_mode = ThemeMode::System;
     assert!(cfg.sync_system_theme(false));
     assert!(!cfg.is_dark());

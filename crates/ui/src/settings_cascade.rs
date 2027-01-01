@@ -9,7 +9,29 @@ pub const SAFE_TRIANGLE_TIMEOUT_MS: u64 = 420;
 pub const MODE_EXPAND_TAU_MS: f32 = 48.0;
 pub const SAVE_HOVER_TAU_MS: f32 = 45.0;
 pub const HOLD_DELETE_MS: f32 = 1600.0;
+pub const DELETE_FADE_MS: f32 = 240.0;
+pub const ENTER_DELETE_ARM_MS: u64 = 220;
 pub const PICKER_DRAG_COOLDOWN_MS: u64 = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrashHoldSource {
+    Mouse,
+    EnterKey,
+}
+
+#[derive(Clone, Debug)]
+pub struct TrashHoldState {
+    pub idx: usize,
+    pub name: String,
+    pub started_at: Instant,
+    pub source: TrashHoldSource,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeletingTheme {
+    pub name: String,
+    pub elapsed_ms: f32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsCategory {
@@ -244,6 +266,10 @@ pub struct SettingsCascadeState {
     pub presets_scroll: usize,
     pub presets_highlight: Option<usize>,
     pub presets_snapshot: Option<ThemeSnapshot>,
+    /// Polarity locked while the `Presets` dropdown is open so borderline themes never swap the list.
+    pub presets_polarity_dark: Option<bool>,
+    /// Last real screen cursor `(x, y)` inside `Presets` so synthetic `WM_MOUSEMOVE` events never hijack keyboard navigation.
+    pub last_presets_cursor_px: Option<(i32, i32)>,
     pub picker_open: bool,
     pub picker_alpha: f32,
     pub picker_target_alpha: f32,
@@ -260,8 +286,12 @@ pub struct SettingsCascadeState {
     /// Animated opacity fraction `0.0..=1.0` for the `Guardar tema` button hover (`0.30 -> 0.70`).
     pub save_hover_frac: f32,
     pub save_hovered: bool,
-    /// Hold-to-delete progress state for custom theme trash icon: `(visible_idx, theme_name, started_at)`.
-    pub trash_hold: Option<(usize, String, Instant)>,
+    /// Hold-to-delete progress state for custom theme trash icon (mouse hold or long-press Enter).
+    pub trash_hold: Option<TrashHoldState>,
+    /// Short Enter press waiting to either commit (tap) or arm hold-to-delete (long press).
+    pub enter_hold_pending: Option<(usize, String, Instant)>,
+    /// Active fade-out animation before removing a deleted custom theme from disk & list.
+    pub deleting_theme: Option<DeletingTheme>,
     pub safe_triangle: Option<SafeTriangle>,
     pub pending_category: Option<SettingsCategory>,
     pub last_main_cursor: Option<(f32, f32)>,
@@ -289,6 +319,8 @@ impl Default for SettingsCascadeState {
             presets_scroll: 0,
             presets_highlight: None,
             presets_snapshot: None,
+            presets_polarity_dark: None,
+            last_presets_cursor_px: None,
             picker_open: false,
             picker_alpha: 0.0,
             picker_target_alpha: 0.0,
@@ -303,6 +335,8 @@ impl Default for SettingsCascadeState {
             save_hover_frac: 0.0,
             save_hovered: false,
             trash_hold: None,
+            enter_hold_pending: None,
+            deleting_theme: None,
             safe_triangle: None,
             pending_category: None,
             last_main_cursor: None,
@@ -346,11 +380,43 @@ impl SettingsCascadeState {
 
     pub fn trash_hold_progress(&self, idx: usize, now: Instant) -> f32 {
         match &self.trash_hold {
-            Some((h_idx, _, started)) if *h_idx == idx => {
-                (now.saturating_duration_since(*started).as_secs_f32() * 1000.0 / HOLD_DELETE_MS)
+            Some(hold) if hold.idx == idx => {
+                (now.saturating_duration_since(hold.started_at).as_secs_f32() * 1000.0
+                    / HOLD_DELETE_MS)
                     .clamp(0.0, 1.0)
             }
             _ => 0.0,
+        }
+    }
+
+    /// Returns row opacity `0.0..=1.0` while a custom theme is fading out after hold-to-delete.
+    pub fn deleting_row_alpha(&self, name: &str) -> f32 {
+        match &self.deleting_theme {
+            Some(d) if d.name.eq_ignore_ascii_case(name) => {
+                let t = (d.elapsed_ms / DELETE_FADE_MS).clamp(0.0, 1.0);
+                // Smooth ease-out fade
+                (1.0 - t) * (1.0 - t)
+            }
+            _ => 1.0,
+        }
+    }
+
+    pub fn is_theme_deleting(&self, name: &str) -> bool {
+        self.deleting_theme
+            .as_ref()
+            .is_some_and(|d| d.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Returns the name of a custom theme whose fade-out animation just finished.
+    pub fn take_finished_delete(&mut self) -> Option<String> {
+        if self
+            .deleting_theme
+            .as_ref()
+            .is_some_and(|d| d.elapsed_ms >= DELETE_FADE_MS)
+        {
+            self.deleting_theme.take().map(|d| d.name)
+        } else {
+            None
         }
     }
 
@@ -382,6 +448,7 @@ impl SettingsCascadeState {
         self.save_hovered = false;
         self.save_hover_frac = 0.0;
         self.trash_hold = None;
+        self.enter_hold_pending = None;
         self.safe_triangle = None;
         self.pending_category = None;
         self.last_main_cursor = None;
@@ -396,6 +463,7 @@ impl SettingsCascadeState {
         self.hex_select_all = false;
         self.saving_theme = false;
         self.trash_hold = None;
+        self.enter_hold_pending = None;
         self.safe_triangle = None;
         self.pending_category = None;
         self.last_main_cursor = None;
@@ -415,6 +483,7 @@ impl SettingsCascadeState {
         self.save_hovered = false;
         self.save_hover_frac = 0.0;
         self.trash_hold = None;
+        self.enter_hold_pending = None;
         self.safe_triangle = None;
         self.pending_category = None;
         self.last_main_cursor = None;
@@ -426,7 +495,10 @@ impl SettingsCascadeState {
         self.presets_target_alpha = 0.0;
         self.presets_highlight = None;
         self.presets_snapshot = None;
+        self.presets_polarity_dark = None;
+        self.last_presets_cursor_px = None;
         self.trash_hold = None;
+        self.enter_hold_pending = None;
         self.picker_open = false;
         self.picker_alpha = 0.0;
         self.picker_target_alpha = 0.0;
@@ -441,6 +513,7 @@ impl SettingsCascadeState {
             self.hex_select_all = false;
             self.saving_theme = false;
             self.trash_hold = None;
+            self.enter_hold_pending = None;
         }
         self.active_category = Some(cat);
         if changed || restart_fade || self.sub_target_alpha < 0.99 {
@@ -453,7 +526,10 @@ impl SettingsCascadeState {
         if self.presets_open && self.presets_target_alpha > 0.5 {
             self.presets_target_alpha = 0.0;
             self.trash_hold = None;
+            self.enter_hold_pending = None;
             self.presets_highlight = None;
+            self.presets_polarity_dark = None;
+            self.last_presets_cursor_px = None;
             self.presets_snapshot.take()
         } else {
             self.picker_target_alpha = 0.0;
@@ -461,7 +537,11 @@ impl SettingsCascadeState {
             self.presets_alpha = self.presets_alpha.min(0.1);
             self.presets_target_alpha = 1.0;
             self.presets_snapshot = Some(ThemeSnapshot::capture(cfg));
+            self.presets_polarity_dark = Some(cfg.is_dark());
+            self.last_presets_cursor_px = None;
             self.presets_highlight = None;
+            self.trash_hold = None;
+            self.enter_hold_pending = None;
             None
         }
     }
@@ -470,13 +550,19 @@ impl SettingsCascadeState {
         self.presets_snapshot = None;
         self.presets_target_alpha = 0.0;
         self.presets_highlight = None;
+        self.presets_polarity_dark = None;
+        self.last_presets_cursor_px = None;
         self.trash_hold = None;
+        self.enter_hold_pending = None;
     }
 
     pub fn cancel_presets_preview(&mut self, cfg: &mut AppConfig) -> bool {
         self.presets_target_alpha = 0.0;
         self.presets_highlight = None;
+        self.presets_polarity_dark = None;
+        self.last_presets_cursor_px = None;
         self.trash_hold = None;
+        self.enter_hold_pending = None;
         if let Some(snap) = self.presets_snapshot.take() {
             snap.restore_into(cfg);
             self.sync_picker_hsv_from_config(cfg);
@@ -588,7 +674,12 @@ impl SettingsCascadeState {
             self.save_hover_frac = stgt;
         }
 
-        if self.trash_hold.is_some() {
+        if self.trash_hold.is_some() || self.enter_hold_pending.is_some() {
+            active = true;
+        }
+
+        if let Some(del) = self.deleting_theme.as_mut() {
+            del.elapsed_ms = (del.elapsed_ms + dt_ms).min(DELETE_FADE_MS);
             active = true;
         }
 

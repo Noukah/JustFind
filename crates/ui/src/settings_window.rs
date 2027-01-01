@@ -721,10 +721,13 @@ impl SettingsWindowManager {
         }
 
         let is_es = strings.info_folder == "Carpeta";
+        let list_polarity = cascade
+            .presets_polarity_dark
+            .unwrap_or_else(|| cfg.is_dark());
         self.last_visible_presets = filter_themes_for_polarity(
             &self.theme_catalog,
             &cfg.custom_themes,
-            cfg.is_dark(),
+            list_polarity,
             is_es,
         );
         let save_dirty = has_unsaved_theme_changes(cfg, &self.theme_catalog);
@@ -1489,15 +1492,26 @@ fn draw_presets_panel(
     let mut y = 6.0;
     for (idx, entry) in entries.iter().enumerate().skip(skip).take(PRESETS_MAX_VISIBLE) {
         let rr = RectF { x: 6.0, y, w: list_w, h: PRESETS_ROW_H };
+        let row_alpha = cascade.deleting_row_alpha(&entry.name);
+        let is_deleting = row_alpha < 0.999;
         let is_active = entry.name.eq_ignore_ascii_case(&active_label)
             || (entry.source == ThemeSource::Builtin
                 && active_label.eq_ignore_ascii_case("Oscuro")
                 && entry.name.starts_with("Oscuro pred"));
-        let is_hov = cascade.presets_highlight == Some(idx)
-            || *hover == CascadeHit::PresetEntry(idx)
-            || *hover == CascadeHit::PresetCustomDelete(idx);
+        let is_hov = !is_deleting
+            && (cascade.presets_highlight == Some(idx)
+                || *hover == CascadeHit::PresetEntry(idx)
+                || *hover == CascadeHit::PresetCustomDelete(idx));
 
-        if is_active {
+        if is_deleting {
+            // Subtle fading red backdrop during deletion fade-out
+            if let Ok(b_del_bg) = unsafe {
+                p.dc_rt
+                    .CreateSolidColorBrush(&color_f("#EF4444", 0.22 * row_alpha), None)
+            } {
+                fill_rr(&p.dc_rt, rr, 8.0, &b_del_bg);
+            }
+        } else if is_active {
             fill_rr(&p.dc_rt, rr, 8.0, &b_sel);
         } else if is_hov {
             fill_rr(&p.dc_rt, rr, 8.0, &b_hov);
@@ -1510,27 +1524,49 @@ fn draw_presets_panel(
         } else {
             10.0
         };
-        draw_txt(
-            &p.dc_rt,
-            &entry.name,
-            fmt_item,
-            RectF { x: rr.x + 12.0, y: rr.y, w: (rr.w - 12.0 - right_pad).max(30.0), h: rr.h },
-            &b_txt,
-        );
+        if is_deleting {
+            if let Ok(b_fade_txt) = unsafe {
+                p.dc_rt
+                    .CreateSolidColorBrush(&color_f(&t.text_primary, row_alpha), None)
+            } {
+                draw_txt(
+                    &p.dc_rt,
+                    &entry.name,
+                    fmt_item,
+                    RectF {
+                        x: rr.x + 12.0 + (1.0 - row_alpha) * 6.0,
+                        y: rr.y,
+                        w: (rr.w - 12.0 - right_pad).max(30.0),
+                        h: rr.h,
+                    },
+                    &b_fade_txt,
+                );
+            }
+        } else {
+            draw_txt(
+                &p.dc_rt,
+                &entry.name,
+                fmt_item,
+                RectF { x: rr.x + 12.0, y: rr.y, w: (rr.w - 12.0 - right_pad).max(30.0), h: rr.h },
+                &b_txt,
+            );
+        }
 
         if is_active {
             draw_bmp(
                 &p.dc_rt,
                 p.icons.checkmark(dark),
                 RectF { x: rr.x + rr.w - 22.0, y: rr.y + 6.5, w: 15.0, h: 15.0 },
-                0.96,
+                0.96 * row_alpha,
             );
         }
-        p.hits.push((rr, CascadeHit::PresetEntry(idx)));
+        if !is_deleting {
+            p.hits.push((rr, CascadeHit::PresetEntry(idx)));
+        }
 
-        // Hold-to-delete trash icon with circular 1.6s progress ring for user-saved themes
+        // Hold-to-delete trash icon with circular 1.6s progress ring for user-saved themes (mouse OR long-press Enter)
         let hold_prog = cascade.trash_hold_progress(idx, now);
-        if entry.source == ThemeSource::UserSaved && (is_hov || hold_prog > 0.0) {
+        if entry.source == ThemeSource::UserSaved && (is_hov || hold_prog > 0.0 || is_deleting) {
             let del_x = if is_active { rr.x + rr.w - 46.0 } else { rr.x + rr.w - 26.0 };
             let del_r = RectF { x: del_x, y: rr.y + 3.0, w: 22.0, h: 22.0 };
             let dcx = del_r.x + del_r.w * 0.5;
@@ -1542,18 +1578,27 @@ fn draw_presets_panel(
                 if let Some(factory) = unsafe { p.dc_rt.GetFactory().ok() } {
                     draw_progress_arc(&factory, &p.dc_rt, dcx, dcy, 10.0, hold_prog, &b_red);
                 }
+            } else if is_deleting {
+                if let Ok(b_done) = unsafe { p.dc_rt.CreateSolidColorBrush(&color_f("#EF4444", row_alpha), None) } {
+                    stroke_rr(&p.dc_rt, RectF { x: dcx - 10.0, y: dcy - 10.0, w: 20.0, h: 20.0 }, 10.0, &b_done, 1.8);
+                }
             }
+            let trash_op = if is_deleting {
+                row_alpha
+            } else if hold_prog > 0.0 || *hover == CascadeHit::PresetCustomDelete(idx) {
+                1.0
+            } else {
+                0.68
+            };
             draw_bmp(
                 &p.dc_rt,
                 p.icons.trash(dark),
                 RectF { x: del_r.x + 4.5, y: del_r.y + 4.5, w: 13.0, h: 13.0 },
-                if hold_prog > 0.0 || *hover == CascadeHit::PresetCustomDelete(idx) {
-                    1.0
-                } else {
-                    0.68
-                },
+                trash_op,
             );
-            p.hits.push((del_r, CascadeHit::PresetCustomDelete(idx)));
+            if !is_deleting {
+                p.hits.push((del_r, CascadeHit::PresetCustomDelete(idx)));
+            }
         }
         y += PRESETS_ROW_H;
     }

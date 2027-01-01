@@ -28,8 +28,9 @@ use desktop_search_ui::i18n::{resolve_strings, Strings};
 use desktop_search_ui::metadata::{MetadataCache, WM_METADATA_READY};
 use desktop_search_ui::quicklook::{QuickLookClient, QuickLookCommand, WM_QUICKLOOK_STATUS};
 use desktop_search_ui::settings_cascade::{
-    color_target_idx, has_unsaved_theme_changes, parse_user_hex, SafeTriangle,
-    SettingsCascadeState, SettingsCategory, PICKER_DRAG_COOLDOWN_MS,
+    color_target_idx, has_unsaved_theme_changes, parse_user_hex, DeletingTheme, SafeTriangle,
+    SettingsCascadeState, SettingsCategory, TrashHoldSource, TrashHoldState, ENTER_DELETE_ARM_MS,
+    PICKER_DRAG_COOLDOWN_MS,
 };
 use desktop_search_ui::shortcuts::{resolve_shortcut, KeyEvent, LogicalKey, ShortcutCommand};
 use desktop_search_ui::themes::{load_theme_catalog, ThemeSource};
@@ -71,9 +72,10 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_APPS,
-    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F10, VK_F11, VK_F5, VK_HOME,
-    VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_COMMA, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F10,
+    VK_F11, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_COMMA, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
@@ -87,8 +89,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CXSMICON, SM_CXVIRTUALSCREEN, SM_CYDRAG, SM_CYICON, SM_CYSCREEN, SM_CYSMICON,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, WM_ACTIVATEAPP, WM_CHAR,
-    WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_MOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SETICON, WM_SETTINGCHANGE,
     WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_USER, MA_NOACTIVATE, WNDCLASSW,
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
@@ -1903,10 +1905,160 @@ impl UiRuntime {
         );
     }
 
+    fn active_preset_index(&self) -> Option<usize> {
+        let is_es = self.strings.info_folder == "Carpeta";
+        let active_label = self
+            .cascade
+            .presets_snapshot
+            .as_ref()
+            .and_then(|s| s.active_custom_theme.as_deref().or(s.active_catalog_theme.as_deref()))
+            .map(str::to_string)
+            .unwrap_or_else(|| self.config.active_preset_label(is_es));
+        self.settings_win.last_visible_presets.iter().position(|entry| {
+            entry.name.eq_ignore_ascii_case(&active_label)
+                || (entry.source == ThemeSource::Builtin
+                    && active_label.eq_ignore_ascii_case("Oscuro")
+                    && entry.name.starts_with("Oscuro pred"))
+        })
+    }
+
+    fn start_trash_hold(&mut self, idx: usize, name: String, source: TrashHoldSource) {
+        self.cascade.trash_hold = Some(TrashHoldState {
+            idx,
+            name,
+            started_at: Instant::now(),
+            source,
+        });
+        unsafe {
+            SetTimer(self.hwnd, TRASH_HOLD_TIMER_ID, 33, None);
+        }
+        self.start_anim_timer();
+        self.sync_settings_popups();
+    }
+
+    fn cancel_trash_hold(&mut self, release_capture: bool) {
+        let was_mouse = self
+            .cascade
+            .trash_hold
+            .as_ref()
+            .is_some_and(|h| h.source == TrashHoldSource::Mouse);
+        self.cascade.trash_hold = None;
+        self.cascade.enter_hold_pending = None;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TRASH_HOLD_TIMER_ID);
+            if release_capture && was_mouse {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    fn finalize_deleted_theme(&mut self, name: String) {
+        let deleted = self.config.delete_custom_theme(&name);
+        if deleted {
+            if let Some(snap) = self.cascade.presets_snapshot.as_mut() {
+                if snap
+                    .active_custom_theme
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&name))
+                {
+                    snap.active_custom_theme = None;
+                }
+            }
+            let _ = self.config.save_to(&self.config_path);
+            self.show_toast(self.strings.settings_theme_deleted.to_string(), 1800);
+        }
+        let is_es = self.strings.info_folder == "Carpeta";
+        let polarity = self
+            .cascade
+            .presets_polarity_dark
+            .unwrap_or_else(|| self.config.is_dark());
+        let new_count = desktop_search_ui::themes::filter_themes_for_polarity(
+            &self.settings_win.theme_catalog,
+            &self.config.custom_themes,
+            polarity,
+            is_es,
+        )
+        .len();
+        if new_count == 0 {
+            self.cascade.presets_highlight = None;
+            self.cascade.presets_scroll = 0;
+        } else {
+            if let Some(h) = self.cascade.presets_highlight {
+                self.cascade.presets_highlight = Some(h.min(new_count - 1));
+            }
+            let max_sc = new_count.saturating_sub(PRESETS_MAX_VISIBLE);
+            self.cascade.presets_scroll = self.cascade.presets_scroll.min(max_sc);
+        }
+        self.apply_theme_refresh();
+    }
+
+    /// Unified hold-to-delete & fade-out completion driver invoked by BOTH `WM_VSYNC_TICK`
+    /// and `TRASH_HOLD_TIMER_ID` so low-priority `WM_TIMER` starvation never misses a delete.
+    fn poll_trash_hold(&mut self) {
+        let now = Instant::now();
+
+        // 1. Promote a held Enter press on a UserSaved theme into a full circular hold-to-delete.
+        if let Some((idx, name, pressed_at)) = self.cascade.enter_hold_pending.clone() {
+            let enter_down = unsafe { (GetAsyncKeyState(VK_RETURN.0 as i32) as u16 & 0x8000) != 0 };
+            if !enter_down {
+                // Short tap (released before arm threshold) -> select theme!
+                self.cascade.enter_hold_pending = None;
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TRASH_HOLD_TIMER_ID);
+                }
+                self.commit_preset_at(idx);
+                return;
+            }
+            if now.saturating_duration_since(pressed_at).as_millis() as u64 >= ENTER_DELETE_ARM_MS {
+                self.cascade.enter_hold_pending = None;
+                self.start_trash_hold(idx, name, TrashHoldSource::EnterKey);
+                return;
+            }
+        }
+
+        // 2. Drive active hold-to-delete ring (mouse or Enter key).
+        if let Some(hold) = self.cascade.trash_hold.clone() {
+            let still_down = match hold.source {
+                TrashHoldSource::Mouse => {
+                    unsafe { (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 }
+                }
+                TrashHoldSource::EnterKey => {
+                    unsafe { (GetAsyncKeyState(VK_RETURN.0 as i32) as u16 & 0x8000) != 0 }
+                }
+            };
+            if !still_down {
+                self.cancel_trash_hold(true);
+                self.sync_settings_popups();
+                return;
+            }
+            let prog = self.cascade.trash_hold_progress(hold.idx, now);
+            if prog >= 1.0 {
+                self.cancel_trash_hold(true);
+                // Start smooth fade-out animation before actually removing from list & config.toml.
+                self.cascade.deleting_theme = Some(DeletingTheme {
+                    name: hold.name,
+                    elapsed_ms: 0.0,
+                });
+                self.start_anim_timer();
+                self.sync_settings_popups();
+                return;
+            }
+            self.sync_settings_popups();
+        }
+
+        // 3. Finalize theme deletion once fade-out completes.
+        if let Some(done_name) = self.cascade.take_finished_delete() {
+            self.finalize_deleted_theme(done_name);
+        }
+    }
+
     fn preview_preset_at(&mut self, idx: usize) {
         let Some(entry) = self.settings_win.last_visible_presets.get(idx).cloned() else {
             return;
         };
+        if self.cascade.is_theme_deleting(&entry.name) {
+            return;
+        }
         if self.cascade.presets_highlight == Some(idx) {
             return;
         }
@@ -1939,6 +2091,9 @@ impl UiRuntime {
         let Some(entry) = self.settings_win.last_visible_presets.get(idx).cloned() else {
             return;
         };
+        if self.cascade.is_theme_deleting(&entry.name) {
+            return;
+        }
         match entry.source {
             ThemeSource::UserSaved => {
                 self.config.apply_custom_theme(&entry.name);
@@ -2019,23 +2174,32 @@ impl UiRuntime {
             self.start_anim_timer();
         }
 
-        // Cancel hold-to-delete if pointer leaves the active trash button.
-        if let Some((h_idx, _, _)) = &self.cascade.trash_hold {
-            let still_on = kind == PopupKind::Presets
-                && matches!(hit, CascadeHit::PresetCustomDelete(i) if i == *h_idx);
-            if !still_on {
-                self.cascade.trash_hold = None;
-                unsafe {
-                    let _ = KillTimer(self.hwnd, TRASH_HOLD_TIMER_ID);
+        // Cancel mouse hold-to-delete if pointer moves off the active trash button.
+        if let Some(hold) = &self.cascade.trash_hold {
+            if hold.source == TrashHoldSource::Mouse {
+                let h_idx = hold.idx;
+                let still_on = kind == PopupKind::Presets
+                    && matches!(hit, CascadeHit::PresetCustomDelete(i) if i == h_idx);
+                if !still_on {
+                    self.cancel_trash_hold(true);
+                    self.sync_settings_popups();
                 }
-                self.sync_settings_popups();
             }
         }
 
-        // Live-preview presets on hover (zero disk writes until clicked).
+        // Live-preview presets on REAL pointer motion only (ignore synthesized WM_MOUSEMOVE so
+        // arrow-key navigation never snaps back to the stationary mouse row).
         if kind == PopupKind::Presets {
-            if let CascadeHit::PresetEntry(idx) = &hit {
-                self.preview_preset_at(*idx);
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                let cur_px = (pt.x, pt.y);
+                let moved = self.cascade.last_presets_cursor_px != Some(cur_px);
+                self.cascade.last_presets_cursor_px = Some(cur_px);
+                if moved {
+                    if let CascadeHit::PresetEntry(idx) = &hit {
+                        self.preview_preset_at(*idx);
+                    }
+                }
             }
         }
 
@@ -2169,10 +2333,36 @@ impl UiRuntime {
             self.cascade.saving_theme = false;
             self.cascade.theme_name_buf.clear();
         }
-        if !matches!(hit, CascadeHit::PresetCustomDelete(_)) && self.cascade.trash_hold.is_some() {
-            self.cascade.trash_hold = None;
-            unsafe {
-                let _ = KillTimer(self.hwnd, TRASH_HOLD_TIMER_ID);
+        if !matches!(hit, CascadeHit::PresetCustomDelete(_))
+            && (self.cascade.trash_hold.is_some() || self.cascade.enter_hold_pending.is_some())
+        {
+            self.cancel_trash_hold(true);
+        }
+        // Clicking anywhere else inside `Temas` (or blank area of `Main`) dismisses open Level-2 popups cleanly.
+        if matches!(kind, PopupKind::Sub | PopupKind::Main) {
+            let mut restored_theme = false;
+            let mut dismissed_any = false;
+            if self.cascade.presets_open
+                && self.cascade.presets_target_alpha > 0.5
+                && !matches!(hit, CascadeHit::PresetsBtn)
+            {
+                restored_theme = self.cascade.cancel_presets_preview(&mut self.config);
+                dismissed_any = true;
+            }
+            if self.cascade.picker_open
+                && self.cascade.picker_target_alpha > 0.5
+                && !matches!(hit, CascadeHit::ColorSwatch(_) | CascadeHit::ColorHex(_))
+            {
+                self.cascade.picker_target_alpha = 0.0;
+                dismissed_any = true;
+            }
+            if dismissed_any {
+                self.start_anim_timer();
+                if restored_theme {
+                    self.apply_theme_refresh();
+                } else {
+                    self.sync_settings_popups();
+                }
             }
         }
         match hit {
@@ -2258,13 +2448,13 @@ impl UiRuntime {
             }
             CascadeHit::PresetCustomDelete(idx) => {
                 if let Some(entry) = self.settings_win.last_visible_presets.get(idx).cloned() {
-                    if entry.source == ThemeSource::UserSaved {
-                        self.cascade.trash_hold = Some((idx, entry.name, Instant::now()));
+                    if entry.source == ThemeSource::UserSaved
+                        && !self.cascade.is_theme_deleting(&entry.name)
+                    {
                         unsafe {
-                            SetTimer(self.hwnd, TRASH_HOLD_TIMER_ID, 33, None);
+                            SetCapture(hwnd_popup);
                         }
-                        self.start_anim_timer();
-                        self.sync_settings_popups();
+                        self.start_trash_hold(idx, entry.name, TrashHoldSource::Mouse);
                     }
                 }
             }
@@ -3276,29 +3466,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                                 }
                             }
                         } else if timer_id == TRASH_HOLD_TIMER_ID {
-                            let lbtn = (GetKeyState(0x01) as u16 & 0x8000) != 0;
-                            if !lbtn {
-                                let _ = KillTimer(hwnd, TRASH_HOLD_TIMER_ID);
-                                if rt.cascade.trash_hold.take().is_some() {
-                                    rt.sync_settings_popups();
-                                }
-                            } else if let Some((h_idx, h_name, _)) = rt.cascade.trash_hold.clone() {
-                                let prog = rt.cascade.trash_hold_progress(h_idx, Instant::now());
-                                if prog >= 1.0 {
-                                    let _ = KillTimer(hwnd, TRASH_HOLD_TIMER_ID);
-                                    rt.cascade.trash_hold = None;
-                                    if rt.config.delete_custom_theme(&h_name) {
-                                        let _ = rt.config.save_to(&rt.config_path);
-                                        rt.show_toast(
-                                            rt.strings.settings_theme_deleted.to_string(),
-                                            1800,
-                                        );
-                                    }
-                                    rt.apply_theme_refresh();
-                                } else {
-                                    rt.sync_settings_popups();
-                                }
-                            } else {
+                            rt.poll_trash_hold();
+                            if rt.cascade.trash_hold.is_none()
+                                && rt.cascade.enter_hold_pending.is_none()
+                            {
                                 let _ = KillTimer(hwnd, TRASH_HOLD_TIMER_ID);
                             }
                         } else if timer_id == DRAG_AUTOSCROLL_TIMER_ID {
@@ -3351,11 +3522,22 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         let animating = rt.state.tick_animation(dt_ms);
                         let was_cascade_open = rt.cascade.main_open;
                         let cascade_anim = rt.cascade.tick(dt_ms);
+                        if rt.cascade.trash_hold.is_some()
+                            || rt.cascade.enter_hold_pending.is_some()
+                            || rt.cascade.deleting_theme.is_some()
+                        {
+                            rt.poll_trash_hold();
+                        }
                         rt.invalidate();
                         if was_cascade_open || rt.cascade.main_open {
                             rt.sync_settings_popups();
                         }
-                        if !animating && !cascade_anim {
+                        if !animating
+                            && !cascade_anim
+                            && rt.cascade.trash_hold.is_none()
+                            && rt.cascade.enter_hold_pending.is_none()
+                            && rt.cascade.deleting_theme.is_none()
+                        {
                             rt.stop_anim_timer();
                         }
                     }
@@ -3834,12 +4016,68 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                                 let total = rt.settings_win.last_visible_presets.len();
                                 if total > 0 {
                                     if vk == VK_RETURN.0 {
-                                        if let Some(idx) = rt.cascade.presets_highlight {
-                                            rt.commit_preset_at(idx);
+                                        // Ignore auto-repeat WM_KEYDOWN while holding Enter to delete!
+                                        let is_repeat = (lparam.0 & (1 << 30)) != 0;
+                                        if !is_repeat
+                                            && rt.cascade.enter_hold_pending.is_none()
+                                            && rt.cascade.trash_hold.is_none()
+                                        {
+                                            let idx_opt = rt
+                                                .cascade
+                                                .presets_highlight
+                                                .or_else(|| rt.active_preset_index());
+                                            if let Some(idx) = idx_opt {
+                                                if let Some(entry) = rt
+                                                    .settings_win
+                                                    .last_visible_presets
+                                                    .get(idx)
+                                                    .cloned()
+                                                {
+                                                    if entry.source == ThemeSource::UserSaved
+                                                        && !rt
+                                                            .cascade
+                                                            .is_theme_deleting(&entry.name)
+                                                    {
+                                                        rt.cascade.presets_highlight = Some(idx);
+                                                        rt.cascade.enter_hold_pending = Some((
+                                                            idx,
+                                                            entry.name,
+                                                            Instant::now(),
+                                                        ));
+                                                        SetTimer(
+                                                            rt.hwnd,
+                                                            TRASH_HOLD_TIMER_ID,
+                                                            33,
+                                                            None,
+                                                        );
+                                                        rt.start_anim_timer();
+                                                    } else if !rt
+                                                        .cascade
+                                                        .is_theme_deleting(&entry.name)
+                                                    {
+                                                        rt.commit_preset_at(idx);
+                                                    }
+                                                }
+                                            }
                                         }
                                     } else {
-                                        let cur = rt.cascade.presets_highlight;
-                                        let next = if vk == VK_DOWN.0 {
+                                        // Cancel any pending hold-to-delete when moving with arrow keys.
+                                        if rt.cascade.trash_hold.is_some()
+                                            || rt.cascade.enter_hold_pending.is_some()
+                                        {
+                                            rt.cancel_trash_hold(true);
+                                        }
+                                        // Snapshot stationary cursor so synthesized WM_MOUSEMOVE never snaps back.
+                                        let mut cur_pt = POINT::default();
+                                        if GetCursorPos(&mut cur_pt).is_ok() {
+                                            rt.cascade.last_presets_cursor_px =
+                                                Some((cur_pt.x, cur_pt.y));
+                                        }
+                                        let cur = rt
+                                            .cascade
+                                            .presets_highlight
+                                            .or_else(|| rt.active_preset_index());
+                                        let mut next = if vk == VK_DOWN.0 {
                                             match cur {
                                                 Some(i) => (i + 1).min(total - 1),
                                                 None => 0,
@@ -3850,6 +4088,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                                                 None => total - 1,
                                             }
                                         };
+                                        // Skip a row that is currently fading out.
+                                        if rt.settings_win.last_visible_presets.get(next).is_some_and(
+                                            |e| rt.cascade.is_theme_deleting(&e.name),
+                                        ) {
+                                            if vk == VK_DOWN.0 && next + 1 < total {
+                                                next += 1;
+                                            } else if vk == VK_UP.0 && next > 0 {
+                                                next -= 1;
+                                            }
+                                        }
                                         if next < rt.cascade.presets_scroll {
                                             rt.cascade.presets_scroll = next;
                                         } else if next
@@ -3972,6 +4220,37 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         if let Some(rt) = guard.as_mut() {
                             rt.state.context_menu_open = false;
                             rt.invalidate();
+                        }
+                    }
+                });
+            }
+            if handled {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_KEYUP => {
+            let vk = wparam.0 as u16;
+            let mut handled = false;
+            if vk == VK_RETURN.0 {
+                RUNTIME.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(rt) = guard.as_mut() {
+                            if let Some((idx, _, _)) = rt.cascade.enter_hold_pending.take() {
+                                handled = true;
+                                let _ = KillTimer(hwnd, TRASH_HOLD_TIMER_ID);
+                                rt.commit_preset_at(idx);
+                            } else if rt
+                                .cascade
+                                .trash_hold
+                                .as_ref()
+                                .is_some_and(|h| h.source == TrashHoldSource::EnterKey)
+                            {
+                                handled = true;
+                                rt.cancel_trash_hold(false);
+                                rt.sync_settings_popups();
+                            }
                         }
                     }
                 });
@@ -4580,9 +4859,13 @@ unsafe fn settings_popup_wndproc_inner(
                                 rt.start_anim_timer();
                             }
                             if kind == Some(PopupKind::Presets)
-                                && rt.cascade.trash_hold.take().is_some()
+                                && rt
+                                    .cascade
+                                    .trash_hold
+                                    .as_ref()
+                                    .is_some_and(|h| h.source == TrashHoldSource::Mouse)
                             {
-                                let _ = KillTimer(rt.hwnd, TRASH_HOLD_TIMER_ID);
+                                rt.cancel_trash_hold(true);
                             }
                             rt.sync_settings_popups();
                         }
@@ -4615,9 +4898,13 @@ unsafe fn settings_popup_wndproc_inner(
                     if let Some(rt) = guard.as_mut() {
                         let had_pressed = rt.settings_win.pressed_hit != CascadeHit::None;
                         rt.settings_win.pressed_hit = CascadeHit::None;
-                        let had_hold = rt.cascade.trash_hold.take().is_some();
-                        if had_hold {
-                            let _ = KillTimer(rt.hwnd, TRASH_HOLD_TIMER_ID);
+                        let had_mouse_hold = rt
+                            .cascade
+                            .trash_hold
+                            .as_ref()
+                            .is_some_and(|h| h.source == TrashHoldSource::Mouse);
+                        if had_mouse_hold {
+                            rt.cancel_trash_hold(true);
                         }
                         if rt.dragging_popup_sv || rt.dragging_popup_hue {
                             rt.dragging_popup_sv = false;
@@ -4628,7 +4915,7 @@ unsafe fn settings_popup_wndproc_inner(
                             let _ = ReleaseCapture();
                             let _ = rt.config.save_to(&rt.config_path);
                         }
-                        if had_pressed || had_hold {
+                        if had_pressed || had_mouse_hold {
                             rt.sync_settings_popups();
                         }
                     }
