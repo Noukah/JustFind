@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
-    WINHTTP_QUERY_FLAG_NUMBER,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
@@ -344,19 +344,22 @@ fn http_get_bytes(
         let ua = to_wide("JustFind-Updater/1.0");
         let h_session = WinHttpOpen(
             PCWSTR(ua.as_ptr()),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
         );
         if h_session.is_null() {
-            return Err("WinHttpOpen falló".into());
+            let err = GetLastError().0;
+            return Err(format!("WinHttpOpen falló ({err})"));
         }
+        let _ = WinHttpSetTimeouts(h_session, 10_000, 10_000, 15_000, 30_000);
         let h_host = to_wide(host);
         let h_conn = WinHttpConnect(h_session, PCWSTR(h_host.as_ptr()), 443, 0);
         if h_conn.is_null() {
+            let err = GetLastError().0;
             let _ = WinHttpCloseHandle(h_session);
-            return Err("No se pudo conectar con GitHub".into());
+            return Err(format!("No se pudo conectar con GitHub ({err})"));
         }
         let verb = to_wide("GET");
         let w_path = to_wide(path);
@@ -370,18 +373,49 @@ fn http_get_bytes(
             WINHTTP_FLAG_SECURE,
         );
         if h_req.is_null() {
+            let err = GetLastError().0;
             let _ = WinHttpCloseHandle(h_conn);
             let _ = WinHttpCloseHandle(h_session);
-            return Err("WinHttpOpenRequest falló".into());
+            return Err(format!("WinHttpOpenRequest falló ({err})"));
         }
 
-        let headers = to_wide("Accept: application/vnd.github+json\r\n");
+        // WinHttpSendRequest takes an explicit slice length; do NOT include a trailing NUL.
+        let headers: Vec<u16> = "Accept: application/vnd.github+json\r\n"
+            .encode_utf16()
+            .collect();
         let ok_send = WinHttpSendRequest(h_req, Some(&headers), None, 0, 0, 0);
-        if ok_send.is_err() || WinHttpReceiveResponse(h_req, std::ptr::null_mut()).is_err() {
+        if ok_send.is_err() {
+            let err = GetLastError().0;
             let _ = WinHttpCloseHandle(h_req);
             let _ = WinHttpCloseHandle(h_conn);
             let _ = WinHttpCloseHandle(h_session);
-            return Err("Sin conexión con GitHub Releases".into());
+            return Err(format!("Sin conexión con GitHub Releases (send {err})"));
+        }
+        if WinHttpReceiveResponse(h_req, std::ptr::null_mut()).is_err() {
+            let err = GetLastError().0;
+            let _ = WinHttpCloseHandle(h_req);
+            let _ = WinHttpCloseHandle(h_conn);
+            let _ = WinHttpCloseHandle(h_session);
+            return Err(format!("Sin conexión con GitHub Releases (recv {err})"));
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_sz = std::mem::size_of::<u32>() as u32;
+        if WinHttpQueryHeaders(
+            h_req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status_code as *mut u32 as *mut _),
+            &mut status_sz,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+            && !(200..300).contains(&status_code)
+        {
+            let _ = WinHttpCloseHandle(h_req);
+            let _ = WinHttpCloseHandle(h_conn);
+            let _ = WinHttpCloseHandle(h_session);
+            return Err(format!("GitHub respondió HTTP {status_code}"));
         }
 
         let mut content_len: u32 = 0;
@@ -469,5 +503,22 @@ pub fn sha256_hex(data: &[u8]) -> Result<String, String> {
             hex.push_str(&format!("{b:02x}"));
         }
         Ok(hex)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn live_github_release_check() {
+        let body =
+            http_get_bytes(RELEASES_API_HOST, RELEASES_API_PATH, MAX_JSON_BYTES, None)
+                .expect("WinHTTP GET should succeed against GitHub Releases");
+        let text = String::from_utf8_lossy(&body);
+        let info = parse_release_json(&text).expect("Release JSON should parse");
+        println!("LIVE RELEASE: tag={} version={} url={}", info.tag, info.version, info.setup_url);
+        assert!(info.setup_url.starts_with("https://"));
     }
 }

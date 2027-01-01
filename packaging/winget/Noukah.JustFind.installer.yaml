@@ -15,6 +15,6 @@ UpgradeBehavior: install
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/Noukah/JustFind/releases/download/v0.2.0/FileSearch-Setup.exe
-    InstallerSha256: B4ED85619003CF93932DA957848B3F73D13EB4D01AD071A4997BB9146E1B3ABB
+    InstallerSha256: 723DBA00F5978201FD1CE96D8922105CD78EEF1D66CE2422716DAB5AE7B0E65C
 ManifestType: installer
 ManifestVersion: 1.6.0
